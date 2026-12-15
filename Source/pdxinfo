@@ -4,3 +4,4 @@ description=See which herdr agents are waiting, and approve or deny them.
 bundleID=io.github.tommusrhodus.chaperone
 version=0.1
 buildNumber=1
+imagePath=launcher

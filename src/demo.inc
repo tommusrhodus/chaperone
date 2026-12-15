@@ -1,0 +1,394 @@
+// Demo mode, for DEMO builds only (main.c includes this under #ifdef DEMO).
+// It steps through every screen with made-up data and never touches the
+// network, so the Simulator can show them all. With FRAME_DUMP as well, it
+// saves each screen as demo-NN-name.pbm in the data folder, and writes
+// demo-done after the first pass. Build it with
+//   make DYLIB_FLAGS="-dynamiclib -rdynamic -DFRAME_DUMP -DDEMO"
+// It also draws the launcher art (card, icon, launch image) from the same
+// drawing code, for Source/launcher.
+
+#define DEMO_HOLD_MS 900
+
+static bool demo_keyboard;
+
+static const char demo_screen[] =
+	"╭──────────────────────────────────────────────────────────╮\n"
+	"│ ✻ Welcome to Claude Code!                                │\n"
+	"╰──────────────────────────────────────────────────────────╯\n"
+	"\n"
+	"> Run the login tests and fix whatever fails.\n"
+	"\n"
+	"⏺ I'll start by running the auth tests to see what's failing.\n"
+	"\n"
+	"⏺ Bash(npm test -- auth/login.spec.ts)\n"
+	"  ⎿  FAIL auth/login.spec.ts\n"
+	"       ✗ rejects an expired session token (12 ms)\n"
+	"       ✓ accepts a valid token (4 ms)\n"
+	"\n"
+	"⏺ The expiry check compares seconds with milliseconds. I'll fix that in src/auth/session.ts, then run the tests again.\n"
+	"\n"
+	"⏺ Update(src/auth/session.ts)\n"
+	"  ⎿  Updated src/auth/session.ts with 1 addition and 1 removal\n"
+	"\n"
+	"╭──────────────────────────────────────────────────────────╮\n"
+	"│ Bash command                                             │\n"
+	"│                                                          │\n"
+	"│   npm test -- auth/login.spec.ts                         │\n"
+	"│   Run the login tests again after the fix                │\n"
+	"│                                                          │\n"
+	"│ Do you want to proceed?                                  │\n"
+	"│ ❯ 1. Yes                                                 │\n"
+	"│   2. Yes, and don't ask again for npm test commands      │\n"
+	"│   3. No, and tell Claude what to do differently (esc)    │\n"
+	"╰──────────────────────────────────────────────────────────╯\n";
+
+static void demo_reset(void)
+{
+	app.phase = SETUP;
+	app.pairing = false;
+	app.editing = false;
+	app.field = F_HOST;
+	app.form_error[0] = 0;
+	app.host[0] = app.user[0] = app.password[0] = app.draft[0] = 0;
+	app.message[0] = 0;
+	app.peek = false;
+	app.top = 0;
+	app.selected[0] = 0;
+	app.pager_started = false;
+	app.retry_at = now() + RETRY_MS;
+	pager_init(app.pg, NULL, NULL);
+	memset(app.ssh, 0, sizeof *app.ssh);
+	memset(&app.cfg, 0, sizeof app.cfg);
+	snprintf(app.cfg.host, sizeof app.cfg.host, "192.168.1.20");
+	demo_keyboard = false;
+	demo_steady_caret = true;
+}
+
+static void demo_filled(void)
+{
+	snprintf(app.host, sizeof app.host, "192.168.1.20");
+	snprintf(app.user, sizeof app.user, "jdoe");
+	snprintf(app.password, sizeof app.password, "correct-horse");
+}
+
+static void demo_item(const char *address, const char *title, const char *kind, const char *msg, bool answered)
+{
+	pager_item *it = &app.pg->items[app.pg->count++];
+	memset(it, 0, sizeof *it);
+	snprintf(it->address, sizeof it->address, "%s", address);
+	snprintf(it->title, sizeof it->title, "%s", title);
+	snprintf(it->app, sizeof it->app, "claude-code");
+	snprintf(it->kind, sizeof it->kind, "%s", kind);
+	snprintf(it->msg, sizeof it->msg, "%s", msg);
+	it->answered = answered;
+}
+
+static void demo_running(int agents)
+{
+	app.phase = RUNNING;
+	app.pager_started = true;
+	app.pg->have_list = true;
+	app.pg->agents = agents;
+}
+
+static void demo_many(void)
+{
+	demo_running(7);
+	demo_item("t1s", "✳ fix-login-bug", "permission", "Bash command: npm test -- auth/login.spec.ts", false);
+	demo_item("t2", "refactor-payments-module-for-the-new-billing-api", "question",
+	          "Which retry strategy should the payment client use? 1. Exponential backoff with jitter "
+	          "2. A fixed 5 second interval 3. No retries: fail fast and let the caller decide", false);
+	demo_item("t3", "update-readme", "permission", "Edit file: README.md", true);
+	demo_item("t4s", "migrate-db", "auth", "", false);
+	demo_item("t5", "add-dark-mode-toggle-to-the-settings-page", "permission",
+	          "Write file: src/settings/ThemeToggle.tsx", false);
+	demo_item("t6", "bump-deps", "permission",
+	          "Bash command: npm install --save-dev typescript@latest eslint@latest prettier@latest vitest@latest", false);
+}
+
+static void demo_note(const char *text)
+{
+	snprintf(app.pg->note, sizeof app.pg->note, "%s", text);
+	app.pg->note_serial++;
+}
+
+static void demo_peek(int top, bool gone)
+{
+	demo_many();
+	app.peek = true;
+	snprintf(app.peek_of, sizeof app.peek_of, "%s", gone ? "t9" : "t1s");
+	snprintf(app.pg->screen, sizeof app.pg->screen, "%s", demo_screen);
+	app.pg->screen_serial = 2;
+	app.peek_serial = 1;
+	app.peek_top = top;
+}
+
+// ---- launcher art, drawn with the app's own pieces
+
+// The Chaperone mark: a terminal window, answered with a button.
+static void icon_mark(int x, int y, int s, LCDColor c)   // s: 1 = 16 px, 2 = 32 px
+{
+	int w = 13 * s, h = 11 * s;
+	pd->graphics->fillRoundRect(x, y + s, w, h, 2 * s, c);
+	pd->graphics->fillRect(x + s, y + 4 * s, w - 2 * s, h - 4 * s, other(c));
+	pd->graphics->fillRect(x + 2 * s, y + 6 * s, s, s, c);           // > prompt
+	pd->graphics->fillRect(x + 3 * s, y + 7 * s, s, s, c);
+	pd->graphics->fillRect(x + 2 * s, y + 8 * s, s, s, c);
+	pd->graphics->fillRect(x + 5 * s, y + 8 * s, 3 * s, s, c);       // _
+	pd->graphics->fillEllipse(x + 8 * s - 1, y + 8 * s - 1, 8 * s + 2, 8 * s + 2, 0, 360, other(c));
+	pd->graphics->fillEllipse(x + 8 * s, y + 8 * s, 8 * s, 8 * s, 0, 360, c);
+	if (s >= 2) draw_text(app.tiny, "A", x + 8 * s + (8 * s - width_of(app.tiny, "A")) / 2, y + 8 * s + 1, other(c));
+	else pd->graphics->fillRect(x + 11, y + 11, 2, 2, other(c));
+}
+
+static void demo_card(int x0, int y0)   // 350 x 155
+{
+	pd->graphics->fillRect(x0, y0, 350, 155, kColorWhite);
+	icon_mark(x0 + 20, y0 + 22, 2, kColorBlack);
+	draw_text(app.big, "Chaperone", x0 + 20, y0 + 60, kColorBlack);
+	draw_para(app.small, "Answer your coding agents from your Playdate.", x0 + 20, y0 + 94, 166, 3,
+	          kColorBlack, kAlignTextLeft);
+
+	// The two buttons that do the work.
+	static const char *labels[] = { "Approve", "Deny" };
+	static const char *letters[] = { "A", "B" };
+	pd->graphics->fillRect(x0 + 198, y0, 152, 155, GRAY);
+	pd->graphics->fillRoundRect(x0 + 208, y0 + 22, 132, 111, 12, kColorWhite);
+	pd->graphics->drawRoundRect(x0 + 208, y0 + 22, 132, 111, 12, 2, kColorBlack);
+	for (int i = 0; i < 2; i++) {
+		int cx = x0 + 232, cy = y0 + 51 + i * 53;
+		pd->graphics->fillEllipse(cx - 18, cy - 18, 36, 36, 0, 360, kColorBlack);
+		draw_text(app.big, letters[i], cx - width_of(app.big, letters[i]) / 2 + 1, cy - 16, kColorWhite);
+		draw_text(app.bold, labels[i], cx + 26, cy - 10, kColorBlack);
+	}
+}
+
+static void demo_launch(void)            // 400 x 240
+{
+	pd->graphics->clear(kColorWhite);
+	icon_mark(W / 2 - 16, 72, 2, kColorBlack);
+	draw_text(app.big, "Chaperone", (W - width_of(app.big, "Chaperone")) / 2, 116, kColorBlack);
+}
+
+// ---- the steps
+
+static void s_setup_empty(void) { }
+static void s_setup_user(void) { snprintf(app.host, sizeof app.host, "192.168.1.20"); app.field = F_USER; }
+static void s_setup_filled(void) { demo_filled(); app.field = F_CONNECT; }
+static void s_setup_error(void)
+{
+	snprintf(app.host, sizeof app.host, "192.168.1.20");
+	snprintf(app.user, sizeof app.user, "jdoe");
+	app.field = F_PASSWORD;
+	snprintf(app.form_error, sizeof app.form_error, "Fill in all three first.");
+}
+static void s_setup_cancelled(void)
+{
+	demo_filled();
+	app.password[0] = 0;
+	app.field = F_PASSWORD;
+	snprintf(app.form_error, sizeof app.form_error, "The Mac stopped waiting (it allows 2 minutes). Try again.");
+}
+static void s_kb(int f, const char *draft)
+{
+	demo_filled();
+	if (f == F_HOST) app.host[0] = 0;
+	if (f == F_USER) app.user[0] = 0;
+	if (f == F_PASSWORD) app.password[0] = 0;
+	demo_keyboard = true;
+	app.editing = true;
+	app.field = app.edit_field = f;
+	snprintf(app.draft, sizeof app.draft, "%s", draft);
+}
+static void s_kb_host(void) { s_kb(F_HOST, "192.168.1.2"); }
+static void s_kb_host_long(void) { s_kb(F_HOST, "studio-mac-mini.office.example.com"); }
+static void s_kb_user(void) { s_kb(F_USER, "jdo"); }
+static void s_kb_password(void) { s_kb(F_PASSWORD, "correct-hor"); }
+static void s_fingerprint(void)
+{
+	app.phase = RUNNING;
+	app.pairing = true;
+	app.ssh->state = SSH_HOSTKEY;
+	for (int i = 0; i < 32; i++) app.ssh->server_key_hash[i] = (uint8_t)(i * 73 + 41);
+}
+static void s_asking(void)
+{
+	app.phase = ASKING;
+	snprintf(app.message, sizeof app.message, "%s", "Waiting for network permission…");
+}
+static void s_connecting(void)
+{
+	app.phase = OPENING;
+	app.pairing = true;
+	snprintf(app.message, sizeof app.message, "Connecting to %s…", app.cfg.host);
+}
+static void s_installing(void)
+{
+	app.phase = RUNNING;
+	app.pairing = true;
+	app.ssh->state = SSH_AUTH;
+}
+static void s_starting(void)
+{
+	app.phase = DOWN;
+	snprintf(app.message, sizeof app.message, "Starting…");
+}
+static void s_talking(void)
+{
+	app.phase = RUNNING;
+	snprintf(app.message, sizeof app.message, "Talking to %s…", app.cfg.host);
+}
+static void s_offline(void)
+{
+	app.phase = DOWN;
+	app.retry_at = now() + 3400;
+	snprintf(app.message, sizeof app.message, "Couldn't reach %s: timed out.\nTrying again in a few seconds.", app.cfg.host);
+}
+static void s_broken(void)
+{
+	app.phase = BROKEN;
+	snprintf(app.message, sizeof app.message, "%s",
+	         "Network access is turned off for this app. Allow it in Settings > Permissions.");
+}
+static void s_empty(void) { demo_running(4); }
+static void s_none(void) { demo_running(0); }
+static void s_one(void)
+{
+	demo_running(3);
+	demo_item("t1s", "✳ fix-login-bug", "permission", "Bash command: npm test -- auth/login.spec.ts", false);
+}
+static void s_many(void) { demo_many(); }
+static void s_question(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t2"); }
+static void s_answered(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t3"); }
+static void s_auth(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t4s"); }
+static void s_scrolled(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t6"); }
+static void s_toast(void)
+{
+	demo_many();
+	app.pg->items[0].answered = true;
+	demo_note("Approving: fix-login-bug");
+}
+static void s_toast_deny(void)
+{
+	demo_many();
+	snprintf(app.selected, sizeof app.selected, "t5");
+	app.pg->items[4].answered = true;
+	demo_note("Denying: add-dark-mode-toggle-to-the-settings-page");
+}
+static void s_toast_bad(void) { demo_many(); demo_note("Not sent: no terminal t1s"); }
+static void s_peek_loading(void) { demo_peek(-1, false); app.pg->screen_serial = app.peek_serial; }
+static void s_peek_bottom(void) { demo_peek(-1, false); }
+static void s_peek_top(void) { demo_peek(0, false); }
+static void s_peek_question(void) { demo_peek(-1, false); snprintf(app.peek_of, sizeof app.peek_of, "t2"); }
+static void s_peek_gone(void) { demo_peek(-1, true); }
+static void s_card(void) { }
+static void s_icon(void) { }
+static void s_launch(void) { }
+
+static const struct { const char *name; void (*set)(void); } demo_steps[] = {
+	{ "setup-empty", s_setup_empty },
+	{ "setup-user", s_setup_user },
+	{ "setup-filled", s_setup_filled },
+	{ "setup-error", s_setup_error },
+	{ "setup-error-long", s_setup_cancelled },
+	{ "keyboard-host", s_kb_host },
+	{ "keyboard-host-long", s_kb_host_long },
+	{ "keyboard-user", s_kb_user },
+	{ "keyboard-password", s_kb_password },
+	{ "fingerprint", s_fingerprint },
+	{ "status-permission", s_asking },
+	{ "status-connecting", s_connecting },
+	{ "status-installing-key", s_installing },
+	{ "status-starting", s_starting },
+	{ "status-talking", s_talking },
+	{ "status-offline", s_offline },
+	{ "status-stopped", s_broken },
+	{ "list-empty", s_empty },
+	{ "list-no-agents", s_none },
+	{ "list-one", s_one },
+	{ "list-many", s_many },
+	{ "list-question", s_question },
+	{ "list-answered", s_answered },
+	{ "list-auth", s_auth },
+	{ "list-scrolled", s_scrolled },
+	{ "toast-approve", s_toast },
+	{ "toast-deny", s_toast_deny },
+	{ "toast-not-sent", s_toast_bad },
+	{ "peek-loading", s_peek_loading },
+	{ "peek-bottom", s_peek_bottom },
+	{ "peek-top", s_peek_top },
+	{ "peek-question", s_peek_question },
+	{ "peek-moved-on", s_peek_gone },
+	{ "launcher-card", s_card },
+	{ "launcher-icon", s_icon },
+	{ "launcher-launch", s_launch },
+};
+#define DEMO_STEPS ((int)(sizeof demo_steps / sizeof demo_steps[0]))
+
+static int demo_step = -1, demo_frames;
+static uint32_t demo_since;
+
+static void demo_start(void)
+{
+	demo_reset();
+	demo_step = -1;
+}
+
+static void demo_update(void)
+{
+	if (demo_step < 0 || (int32_t)(now() - demo_since) > DEMO_HOLD_MS) {
+		demo_step++;
+		if (demo_step == DEMO_STEPS) {
+#ifdef FRAME_DUMP
+			char done[16];
+			int n = snprintf(done, sizeof done, "%u\n", pd->system->getSecondsSinceEpoch(NULL));
+			write_file("demo-done", done, n);
+#endif
+			demo_step = 0;
+		}
+		demo_reset();
+		demo_steps[demo_step].set();
+		demo_since = now();
+		demo_frames = 0;
+	}
+	app.keyboard = demo_keyboard;
+
+	const char *name = demo_steps[demo_step].name;
+	if (!strcmp(name, "launcher-card")) {
+		pd->graphics->clear(kColorBlack);
+		demo_card(25, 43);
+	} else if (!strcmp(name, "launcher-icon")) {
+		pd->graphics->clear(kColorWhite);
+		icon_mark(0, 0, 2, kColorBlack);
+	} else if (!strcmp(name, "launcher-launch")) {
+		demo_launch();
+	} else {
+		draw();
+	}
+#ifdef FRAME_DUMP
+	// Frame 6: the screen. Frame 7: the keyboard's area marked, for the
+	// contact sheet (the real keyboard is drawn after update, so it never
+	// shows in dumps). Frame 8: a caption for the contact sheet.
+	char file[64];
+	demo_frames++;
+	if (demo_frames == 6) {
+		snprintf(file, sizeof file, "demo-%02d-%s.pbm", demo_step + 1, name);
+		dump_frame(file);
+	} else if (demo_frames == 7 && app.keyboard) {
+		pd->graphics->fillRect(KB_X, 0, W - KB_X, H, GRAY);
+		pd->graphics->fillRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, kColorWhite);
+		pd->graphics->drawRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, 2, kColorBlack);
+		draw_text(app.bold, "Keyboard", (KB_X + W - width_of(app.bold, "Keyboard")) / 2, H / 2 - 18, kColorBlack);
+		draw_text(app.tiny, "x 222-400", (KB_X + W - width_of(app.tiny, "x 222-400")) / 2, H / 2 + 2, kColorBlack);
+		snprintf(file, sizeof file, "kbmark-%02d.pbm", demo_step + 1);
+		dump_frame(file);
+	} else if (demo_frames == 8) {
+		pd->graphics->clear(kColorWhite);
+		char caption[64];
+		snprintf(caption, sizeof caption, "%02d  %s", demo_step + 1, name);
+		draw_text(app.bold, caption, 2, -1, kColorBlack);
+		snprintf(file, sizeof file, "caption-%02d.pbm", demo_step + 1);
+		dump_frame(file);
+	}
+#endif
+}

@@ -24,3 +24,14 @@ ULIBDIR =
 ULIBS =
 
 include $(SDK)/C_API/buildsupport/common.mk
+
+# The fingerprint font comes from the Playdate SDK at build time. The SDK's
+# licence doesn't allow passing on its files, so they aren't in this repo.
+FONT_SRC = $(SDK)/Resources/Fonts/Roobert
+FONTS = Source/fonts/Roobert-11-Mono-Condensed.fnt Source/fonts/Roobert-11-Mono-Condensed-table-8-16.png
+
+Source/fonts/%: $(FONT_SRC)/%
+	@mkdir -p Source/fonts
+	cp "$<" "$@"
+
+all device simulator pdx: $(FONTS)

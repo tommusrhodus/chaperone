@@ -78,7 +78,8 @@ static struct {
 	int      note_serial;
 	uint32_t note_until;
 
-	LCDFont *bold, *small;
+	LCDFont  *bold, *small, *tiny, *big, *mono;
+	LCDBitmap *fp_line;       // one line of the fingerprint, drawn at 2x
 } app;
 
 static uint8_t read_buf[8192];
@@ -433,6 +434,26 @@ static void start_pairing(void)
 }
 
 // ---------------------------------------------------------------- drawing
+//
+// Black ink on white paper, 8 px margins, a 26 px header and a 24 px footer.
+// One solid black shape per screen marks what the buttons act on: the
+// selected agent, the focused field, or a toast that just happened. Type is
+// Roobert throughout: 11 Bold for names and titles, 11 Medium for reading,
+// 10 Bold for small labels, 20 Medium for status headlines, and 11 Mono,
+// drawn at twice its size, for the host key fingerprint. Icons are drawn
+// here rather than loaded, so each comes in black or white.
+
+#define MARGIN  8
+#define HEAD_H  26
+#define FOOT_Y  (H - 24)
+#define KB_X    222     // the system keyboard covers x >= 222
+#define PITCH   19      // line pitch for 11 pt Roobert
+
+static LCDPattern gray50 = {
+	0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55,
+	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+};
+#define GRAY ((LCDColor)(uintptr_t)gray50)
 
 static size_t codepoints(const char *s)
 {
@@ -458,6 +479,11 @@ static int text_width(LCDFont *f, const char *s, size_t cps)
 	return pd->graphics->getTextWidth(f, s, cps, kUTF8Encoding, 0);
 }
 
+static int width_of(LCDFont *f, const char *s)
+{
+	return text_width(f, s, codepoints(s));
+}
+
 // Most codepoints of s (up to max) that fit in width.
 static size_t fit(LCDFont *f, const char *s, size_t max, int width)
 {
@@ -470,64 +496,319 @@ static size_t fit(LCDFont *f, const char *s, size_t max, int width)
 	return lo;
 }
 
-// One line of text, cut with an ellipsis if it's too wide. Newlines become spaces.
-static void draw_line(LCDFont *f, const char *text, int x, int y, int width)
+static void ink(LCDColor c)
+{
+	pd->graphics->setDrawMode(c == kColorWhite ? kDrawModeFillWhite : kDrawModeFillBlack);
+}
+
+static void draw_cps(LCDFont *f, const char *s, size_t cps, int x, int y, LCDColor c)
+{
+	pd->graphics->setFont(f);
+	ink(c);
+	pd->graphics->drawText(s, cps, kUTF8Encoding, x, y);
+	pd->graphics->setDrawMode(kDrawModeCopy);
+}
+
+static void draw_text(LCDFont *f, const char *s, int x, int y, LCDColor c)
+{
+	draw_cps(f, s, codepoints(s), x, y, c);
+}
+
+// One line of text, cut with an ellipsis if it's too wide. Newlines become
+// spaces. Returns the width drawn.
+static int draw_line(LCDFont *f, const char *text, int x, int y, int width, LCDColor c)
 {
 	char s[256];
 	snprintf(s, sizeof s, "%s", text);
 	for (char *p = s; *p; p++) if (*p == '\n' || *p == '\t' || *p == '\r') *p = ' ';
-	pd->graphics->setFont(f);
 	size_t cps = codepoints(s);
-	if (text_width(f, s, cps) <= width) {
-		pd->graphics->drawText(s, cps, kUTF8Encoding, x, y);
-		return;
+	int w = text_width(f, s, cps);
+	if (w <= width) {
+		draw_cps(f, s, cps, x, y, c);
+		return w;
 	}
 	int dots = text_width(f, "…", 1);
 	size_t n = fit(f, s, cps, width - dots);
-	pd->graphics->drawText(s, n, kUTF8Encoding, x, y);
-	pd->graphics->drawText("…", 1, kUTF8Encoding, x + text_width(f, s, n), y);
+	draw_cps(f, s, n, x, y, c);
+	draw_cps(f, "…", 1, x + text_width(f, s, n), y, c);
+	return text_width(f, s, n) + dots;
 }
 
-static void draw_centered(LCDFont *f, const char *text, int y)
+// Like draw_line, but keeps the end of the text and cuts the start, for a
+// field that's being typed into. Returns the width drawn.
+static int draw_line_end(LCDFont *f, const char *s, int x, int y, int width, LCDColor c)
 {
-	pd->graphics->setFont(f);
-	size_t cps = codepoints(text);
-	pd->graphics->drawText(text, cps, kUTF8Encoding, (W - text_width(f, text, cps)) / 2, y);
+	size_t cps = codepoints(s);
+	int w = text_width(f, s, cps);
+	if (w <= width) {
+		draw_cps(f, s, cps, x, y, c);
+		return w;
+	}
+	int dots = text_width(f, "…", 1);
+	size_t skip = 0;
+	while (skip < cps && text_width(f, s + byte_at(s, skip), cps - skip) > width - dots) skip++;
+	draw_cps(f, "…", 1, x, y, c);
+	draw_cps(f, s + byte_at(s, skip), cps - skip, x + dots, y, c);
+	return dots + text_width(f, s + byte_at(s, skip), cps - skip);
 }
 
-static void draw_wrapped(LCDFont *f, const char *text, int x, int y, int w, int h, PDTextWrappingMode wrap,
-                         PDTextAlignment align)
+typedef struct { const char *s; size_t cps; } span;
+
+// Word-wraps s into at most max lines of width w; *cut says text was left over.
+static int wrap(LCDFont *f, const char *s, int w, span *out, int max, bool *cut)
 {
-	pd->graphics->setFont(f);
-	pd->graphics->drawTextInRect(text, codepoints(text), kUTF8Encoding, x, y, w, h, wrap, align);
+	int n = 0;
+	*cut = false;
+	while (*s) {
+		while (*s == ' ') s++;
+		if (!*s) break;
+		const char *nl = strchr(s, '\n');
+		size_t bytes = nl ? (size_t)(nl - s) : strlen(s), seg = 0;
+		for (size_t i = 0; i < bytes; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) seg++;
+		size_t k = fit(f, s, seg, w);
+		if (k < seg && s[byte_at(s, k)] != ' ') {
+			size_t space = 0;
+			const char *p = s;
+			for (size_t c = 0; c < k; c++) { if (*p == ' ') space = c; p += byte_at(p, 1); }
+			if (space > 0) k = space;
+		}
+		if (k == 0 && seg > 0) k = 1;
+		if (n == max) { *cut = true; break; }
+		out[n].s = s;
+		out[n].cps = k;
+		n++;
+		s += byte_at(s, k);
+		if (k == seg && nl) s = nl + 1;
+	}
+	return n;
 }
 
-static void draw_message(const char *text)
+static int pitch_of(LCDFont *f)
 {
-	draw_wrapped(app.small, text, 20, 80, W - 40, 120, kWrapWord, kAlignTextCenter);
+	return f == app.big ? 26 : f == app.tiny ? 15 : PITCH;
 }
 
-static void draw_header(const char *left, const char *right)
+// Draws wrapped lines; align is kAlignTextLeft or kAlignTextCenter (x is
+// then the centre). The last line gets an ellipsis if text was cut.
+static int draw_para(LCDFont *f, const char *s, int x, int y, int w, int max, LCDColor c, PDTextAlignment align)
 {
-	draw_line(app.bold, left, 8, 4, 240);
-	pd->graphics->setFont(app.small);
-	size_t cps = codepoints(right);
-	int w = text_width(app.small, right, cps);
-	pd->graphics->drawText(right, cps, kUTF8Encoding, W - 8 - w, 6);
-	pd->graphics->drawLine(0, 25, W, 25, 1, kColorBlack);
+	span lines[12];
+	bool cut;
+	if (max > 12) max = 12;
+	int n = wrap(f, s, w, lines, max, &cut);
+	for (int i = 0; i < n; i++) {
+		char buf[256];
+		size_t b = byte_at(lines[i].s, lines[i].cps);
+		if (b >= sizeof buf - 4) b = sizeof buf - 4;
+		memcpy(buf, lines[i].s, b);
+		buf[b] = 0;
+		if (cut && i == n - 1) {
+			size_t len = strlen(buf);
+			while (len > 0 && buf[len - 1] == ' ') buf[--len] = 0;
+			int dots = text_width(f, "…", 1);
+			size_t k = fit(f, buf, codepoints(buf), w - dots);
+			buf[byte_at(buf, k)] = 0;
+			strcat(buf, "…");
+		}
+		int lx = align == kAlignTextCenter ? x - width_of(f, buf) / 2 : x;
+		draw_text(f, buf, lx, y + i * pitch_of(f), c);
+	}
+	return n;
 }
 
-static void draw_footer(const char *hint)
+// ---------------------------------------------------------------- icons
+
+static LCDColor other(LCDColor c) { return c == kColorWhite ? kColorBlack : kColorWhite; }
+
+// 16 x 16: what an agent is waiting for.
+static void icon_kind(const pager_item *it, int x, int y, LCDColor c)
 {
-	pd->graphics->drawLine(0, H - 22, W, H - 22, 1, kColorBlack);
-	const char *text = hint;
+	if (it->answered) {                                   // a tick
+		pd->graphics->drawLine(x + 2, y + 8, x + 6, y + 12, 3, c);
+		pd->graphics->drawLine(x + 6, y + 12, x + 14, y + 3, 3, c);
+	} else if (!strcmp(it->kind, "question")) {           // a speech bubble with "?"
+		pd->graphics->fillRoundRect(x, y, 16, 13, 4, c);
+		pd->graphics->fillTriangle(x + 3, y + 11, x + 9, y + 11, x + 3, y + 16, c);
+		draw_text(app.tiny, "?", x + 5, y - 1, other(c));
+	} else if (!strcmp(it->kind, "auth")) {               // a key
+		pd->graphics->fillEllipse(x, y + 3, 10, 10, 0, 360, c);
+		pd->graphics->fillEllipse(x + 3, y + 6, 4, 4, 0, 360, other(c));
+		pd->graphics->fillRect(x + 9, y + 7, 7, 3, c);
+		pd->graphics->fillRect(x + 12, y + 10, 2, 3, c);
+		pd->graphics->fillRect(x + 15, y + 10, 1, 2, c);
+	} else {                                              // a command prompt: > in a solid window
+		pd->graphics->fillRoundRect(x, y + 1, 16, 14, 3, c);
+		pd->graphics->drawLine(x + 4, y + 5, x + 7, y + 8, 2, other(c));
+		pd->graphics->drawLine(x + 7, y + 8, x + 4, y + 11, 2, other(c));
+		pd->graphics->fillRect(x + 9, y + 11, 4, 2, other(c));
+	}
+}
+
+// 40 x 40 status icons, centred on cx.
+static void icon_alert(int cx, int y, LCDColor c)
+{
+	pd->graphics->fillTriangle(cx, y, cx + 22, y + 38, cx - 22, y + 38, c);
+	pd->graphics->fillRect(cx - 2, y + 12, 5, 14, other(c));
+	pd->graphics->fillRect(cx - 2, y + 29, 5, 5, other(c));
+}
+
+static void icon_wifi(int cx, int y, bool off, LCDColor c)
+{
+	for (int r = 0; r < 3; r++) {
+		int rad = 14 + r * 10;
+		pd->graphics->drawEllipse(cx - rad, y + 42 - rad, rad * 2, rad * 2, 5, -45, 45, c);
+	}
+	pd->graphics->fillEllipse(cx - 5, y + 34, 10, 10, 0, 360, c);
+	if (off) {
+		pd->graphics->drawLine(cx - 22, y + 4, cx + 22, y + 44, 9, other(c));
+		pd->graphics->drawLine(cx - 22, y + 4, cx + 22, y + 44, 4, c);
+	}
+}
+
+static void icon_mug(int cx, int y, LCDColor c)
+{
+	for (int i = 0; i < 3; i++) {                       // steam
+		int x = cx - 12 + i * 9;
+		pd->graphics->drawLine(x, y + 13, x + 3, y + 9, 2, c);
+		pd->graphics->drawLine(x + 3, y + 9, x, y + 5, 2, c);
+		pd->graphics->drawLine(x, y + 5, x + 3, y + 1, 2, c);
+	}
+	pd->graphics->fillRoundRect(cx - 19, y + 18, 32, 24, 5, c);
+	pd->graphics->drawEllipse(cx + 5, y + 22, 16, 15, 5, 0, 360, c);
+	pd->graphics->fillRect(cx - 24, y + 42, 42, 3, c);
+}
+
+// Eight dots chasing round: something is in progress.
+static void spinner(int cx, int cy, int r)
+{
+	static const int8_t ring[8][2] = { {0,-10},{7,-7},{10,0},{7,7},{0,10},{-7,7},{-10,0},{-7,-7} };
+	int head = (int)(now() / 110) % 8;
+	static const uint8_t size[8] = { 10, 9, 8, 7, 6, 5, 4, 4 };
+	for (int i = 0; i < 8; i++) {
+		int d = size[(head - i + 8) % 8];
+		int x = cx + ring[i][0] * r / 10, y = cy + ring[i][1] * r / 10;
+		pd->graphics->fillEllipse(x - d / 2, y - d / 2, d, d, 0, 360, kColorBlack);
+	}
+}
+
+// Small d-pad and crank marks for the footer, 9 px tall.
+static int key_mark(char key, int x, int y, LCDColor c)
+{
+	switch (key) {
+	case 'A': draw_text(app.bold, "Ⓐ", x, y - 1, c); return width_of(app.bold, "Ⓐ");
+	case 'B': draw_text(app.bold, "Ⓑ", x, y - 1, c); return width_of(app.bold, "Ⓑ");
+	case 'R': pd->graphics->fillTriangle(x, y + 2, x + 8, y + 8, x, y + 14, c); return 9;
+	case 'L': pd->graphics->fillTriangle(x + 8, y + 2, x, y + 8, x + 8, y + 14, c); return 9;
+	case 'V':
+		pd->graphics->fillTriangle(x + 5, y, x + 10, y + 6, x, y + 6, c);
+		pd->graphics->fillTriangle(x, y + 9, x + 10, y + 9, x + 5, y + 15, c);
+		return 11;
+	case 'C':   // the crank: a turning arrow
+		pd->graphics->drawEllipse(x, y + 2, 14, 14, 2, 60, 360, c);
+		pd->graphics->fillTriangle(x + 7, y - 1, x + 14, y + 3, x + 7, y + 7, c);
+		return 15;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------- chrome
+
+// Title on the left; on the right, an optional label and a black pill.
+static void draw_header(const char *title, const char *label, const char *pill)
+{
+	int right = W - MARGIN;
+	if (pill && pill[0]) {
+		int w = width_of(app.tiny, pill) + 12;
+		pd->graphics->fillRoundRect(right - w, 5, w, 16, 8, kColorBlack);
+		draw_text(app.tiny, pill, right - w + 6, 5, kColorWhite);
+		right -= w + 6;
+	}
+	int lw = 0;
+	if (label && label[0]) {
+		lw = width_of(app.tiny, label);
+		if (lw > 150) lw = 150;
+		draw_line(app.tiny, label, right - lw, 6, lw, kColorBlack);
+		lw += 10;
+	}
+	draw_line(app.bold, title, MARGIN, 3, right - lw - MARGIN, kColorBlack);
+	pd->graphics->fillRect(0, HEAD_H - 2, W, 2, kColorBlack);
+}
+
+typedef struct { char key; const char *label; } hint;
+
+// True while the pager's latest note should show (3 s after it changes).
+static bool note_showing(void)
+{
 	if (app.pg->note_serial != app.note_serial) {
 		app.note_serial = app.pg->note_serial;
 		app.note_until = now() + NOTE_MS;
 	}
-	if ((int32_t)(app.note_until - now()) > 0) text = app.pg->note;
-	draw_line(app.small, text, 8, H - 18, W - 16);
+	return app.pg->note[0] && (int32_t)(app.note_until - now()) > 0;
 }
+
+// The button legend, or for a moment after something happens, a toast.
+static void draw_footer(const hint *hints, int n)
+{
+	if (note_showing()) {
+		const char *t = app.pg->note;
+		pd->graphics->fillRect(0, FOOT_Y, W, H - FOOT_Y, kColorBlack);
+		bool bad = !strncmp(t, "Not sent", 8) || !strncmp(t, "Couldn't", 8) || !strncmp(t, "Too many", 8) ||
+		           !strncmp(t, "A reply", 7);
+		int x = MARGIN;
+		if (bad) {
+			pd->graphics->fillTriangle(x + 7, FOOT_Y + 4, x + 15, FOOT_Y + 19, x - 1, FOOT_Y + 19, kColorWhite);
+			pd->graphics->fillRect(x + 6, FOOT_Y + 9, 3, 5, kColorBlack);
+			pd->graphics->fillRect(x + 6, FOOT_Y + 15, 3, 2, kColorBlack);
+		} else if (!strncmp(t, "Denying", 7)) {
+			pd->graphics->drawLine(x + 2, FOOT_Y + 6, x + 12, FOOT_Y + 16, 3, kColorWhite);
+			pd->graphics->drawLine(x + 12, FOOT_Y + 6, x + 2, FOOT_Y + 16, 3, kColorWhite);
+		} else {
+			pd->graphics->drawLine(x + 1, FOOT_Y + 11, x + 5, FOOT_Y + 15, 3, kColorWhite);
+			pd->graphics->drawLine(x + 5, FOOT_Y + 15, x + 13, FOOT_Y + 6, 3, kColorWhite);
+		}
+		draw_line(app.bold, t, x + 22, FOOT_Y + 2, W - x - 22 - MARGIN, kColorWhite);
+		return;
+	}
+	if (n == 0) return;
+	pd->graphics->drawLine(0, FOOT_Y, W, FOOT_Y, 1, kColorBlack);
+	int x = MARGIN;
+	for (int i = 0; i < n; i++) {
+		x += key_mark(hints[i].key, x, FOOT_Y + 4, kColorBlack) + 4;
+		x += draw_line(app.small, hints[i].label, x, FOOT_Y + 2, W - MARGIN - x, kColorBlack) + 14;
+	}
+}
+
+// ---------------------------------------------------------------- status
+
+// A screen with no list: an icon (or a spinner), a headline and a detail,
+// centred in the space under the header, with room for `extra` below.
+// Returns the y just under the detail.
+static int draw_status(int icon, const char *headline, const char *detail, int extra)
+{
+	span lines[3];
+	bool cut;
+	int cx = W / 2;
+	int n1 = wrap(app.big, headline, W - 48, lines, 2, &cut);
+	int n2 = detail && detail[0] ? wrap(app.small, detail, W - 72, lines, 3, &cut) : 0;
+	int total = 46 + 12 + n1 * 26 + (n2 ? 4 + n2 * PITCH : 0) + extra - 6;
+	int y = HEAD_H + (H - HEAD_H - total) / 2;
+	switch (icon) {
+	case 's': spinner(cx, y + 22, 20); break;
+	case '!': icon_alert(cx, y + 4, kColorBlack); break;
+	case 'w': icon_wifi(cx, y, false, kColorBlack); break;
+	case 'o': icon_wifi(cx, y, true, kColorBlack); break;
+	}
+	y += 46 + 12;
+	draw_para(app.big, headline, cx, y, W - 48, 2, kColorBlack, kAlignTextCenter);
+	y += n1 * 26;
+	if (n2) {
+		draw_para(app.small, detail, cx, y + 4, W - 72, 3, kColorBlack, kAlignTextCenter);
+		y += 4 + n2 * PITCH;
+	}
+	return y;
+}
+
+// ---------------------------------------------------------------- the list
 
 static int find_item(const char *address)
 {
@@ -536,20 +817,98 @@ static int find_item(const char *address)
 	return -1;
 }
 
-#define ROW_H   46
-#define LIST_Y  28
-#define ROWS    ((H - 24 - LIST_Y) / ROW_H)
+// Terminal titles often start with a spinner or symbol the fonts lack:
+// U+2000 to U+2FFF (punctuation, arrows, dingbats, braille), emoji, and
+// the emoji variation selector. Those are skipped.
+static const char *clean_title(const char *s)
+{
+	for (;;) {
+		const unsigned char *u = (const unsigned char *)s;
+		if (u[0] == ' ') s++;
+		else if (u[0] == 0xE2 || (u[0] == 0xF0 && u[1] == 0x9F) || (u[0] == 0xEF && u[1] == 0xB8 && u[2] == 0x8F))
+			s += byte_at(s, 1);
+		else return s;
+	}
+}
+
+static const char *item_name(const pager_item *it)
+{
+	const char *t = clean_title(it->title);
+	return t[0] ? t : it->app[0] ? it->app : it->address;
+}
+
+static const char *item_detail(const pager_item *it)
+{
+	if (it->answered) return "Answered. Waiting for it to move on…";
+	if (it->msg[0]) return it->msg;
+	if (!strcmp(it->kind, "permission")) return "Wants your permission to go on.";
+	if (!strcmp(it->kind, "question")) return "Has a question for you.";
+	if (!strcmp(it->kind, "auth")) return "Needs you to sign in.";
+	return "Waiting for you.";
+}
+
+static bool is_question(const pager_item *it) { return !strcmp(it->kind, "question"); }
+
+#define LIST_Y      (HEAD_H + 2)
+#define LIST_BOTTOM (FOOT_Y - 1)
+#define ROW_H       46
+#define TEXT_X      34
+#define DETAIL_W    (W - 22 - TEXT_X)   // fits beside the scroll bar too
+
+static int expanded_lines(const pager_item *it)
+{
+	span lines[3];
+	bool cut;
+	return wrap(app.small, item_detail(it), DETAIL_W, lines, 3, &cut);
+}
+
+static int sel_height;   // the selected row's height, worked out once a frame in draw_list
+
+static int row_height(int i, int sel)
+{
+	return i == sel ? sel_height : ROW_H;
+}
+
+static void draw_row(int i, int y, bool selected, int right)
+{
+	pager_item *it = &app.pg->items[i];
+	bool solid = selected && !it->answered;   // answered: Ⓐ and Ⓑ do nothing, so an outline
+	LCDColor c = solid ? kColorWhite : kColorBlack;
+	int h = ROW_H;
+	if (selected) {
+		h = sel_height;
+		if (solid) pd->graphics->fillRoundRect(4, y, right - 4, h - 2, 6, kColorBlack);
+		else pd->graphics->drawRoundRect(4, y, right - 4, h - 2, 6, 2, kColorBlack);
+	}
+	int t = selected ? 5 : 3;     // the card's top padding
+	icon_kind(it, 12, y + t + 3, c);
+
+	int aw = width_of(app.tiny, it->address), tr = right - 10;
+	draw_text(app.tiny, it->address, tr - aw, y + t + 3, c);
+	draw_line(it->answered && !selected ? app.small : app.bold, item_name(it), TEXT_X, y + t, tr - aw - 10 - TEXT_X, c);
+
+	if (selected) draw_para(app.small, item_detail(it), TEXT_X, y + t + 20, DETAIL_W, 3, c, kAlignTextLeft);
+	else draw_line(app.small, item_detail(it), TEXT_X, y + t + 20, tr - TEXT_X, c);
+	if (!selected) pd->graphics->drawLine(TEXT_X, y + h - 1, tr, y + h - 1, 1, GRAY);
+}
 
 static void draw_list(void)
 {
 	pager *p = app.pg;
-	char right[64];
-	snprintf(right, sizeof right, "%d waiting · %d agents", p->count, p->agents);
-	draw_header("Chaperone", right);
+	char label[32], pill[32];
+	snprintf(label, sizeof label, "%d agent%s", p->agents, p->agents == 1 ? "" : "s");
+	snprintf(pill, sizeof pill, "%d waiting", p->count);
+	draw_header("Chaperone", label, p->count ? pill : NULL);
 
 	if (p->count == 0) {
-		draw_centered(app.bold, "Nobody's waiting.", 100);
-		draw_footer("Agents that need an answer show up here.");
+		icon_mug(W / 2, 54, kColorBlack);
+		draw_text(app.big, "Nobody's waiting", (W - width_of(app.big, "Nobody's waiting")) / 2, 112, kColorBlack);
+		char detail[96];
+		if (p->agents == 0) snprintf(detail, sizeof detail, "No agents are running on the Mac right now.");
+		else snprintf(detail, sizeof detail, "Watching %d agent%s. Any that need an answer show up here.",
+		              p->agents, p->agents == 1 ? "" : "s");
+		draw_para(app.small, detail, W / 2, 146, W - 96, 2, kColorBlack, kAlignTextCenter);
+		draw_footer(NULL, 0);
 		return;
 	}
 
@@ -558,147 +917,380 @@ static void draw_list(void)
 		sel = 0;
 		snprintf(app.selected, sizeof app.selected, "%s", p->items[0].address);
 	}
-	if (sel < app.top) app.top = sel;
-	if (sel >= app.top + ROWS) app.top = sel - ROWS + 1;
-	if (app.top > p->count - ROWS) app.top = p->count - ROWS;
-	if (app.top < 0) app.top = 0;
-
-	for (int i = app.top; i < p->count && i < app.top + ROWS; i++) {
-		pager_item *it = &p->items[i];
-		int y = LIST_Y + (i - app.top) * ROW_H;
-		if (i == sel) {
-			pd->graphics->fillRect(0, y - 2, W, ROW_H - 2, kColorBlack);
-			pd->graphics->setDrawMode(kDrawModeFillWhite);
-		}
-		const char *name = it->title[0] ? it->title : it->app[0] ? it->app : it->address;
-		char line[256];
-		snprintf(line, sizeof line, "%s  (%s)", name, it->address);
-		draw_line(app.bold, line, 8, y + 2, W - 16);
-		if (it->answered) snprintf(line, sizeof line, "Answered. Waiting for it to move on…");
-		else snprintf(line, sizeof line, "%s%s%s", it->kind[0] ? it->kind : "waiting", it->msg[0] ? ": " : "", it->msg);
-		draw_line(app.small, line, 8, y + 22, W - 16);
-		pd->graphics->setDrawMode(kDrawModeCopy);
+	// Scroll so the selected row, which is taller, fits; then fill the space below.
+	sel_height = 28 + PITCH * expanded_lines(&p->items[sel]) + 7;
+	int area = LIST_BOTTOM - LIST_Y;
+	if (app.top > sel) app.top = sel;
+	for (;;) {
+		int used = 0;
+		for (int i = app.top; i <= sel; i++) used += row_height(i, sel);
+		if (used <= area || app.top == sel) break;
+		app.top++;
 	}
-	draw_footer("Ⓐ approve   Ⓑ deny   right: read screen");
+	while (app.top > 0) {
+		int used = 0;
+		for (int i = app.top - 1; i < p->count; i++) used += row_height(i, sel);
+		if (used > area) break;
+		app.top--;
+	}
+
+	int total = 0;
+	for (int i = 0; i < p->count; i++) total += row_height(i, sel);
+	bool scrolls = total > area;
+
+	pd->graphics->setClipRect(0, LIST_Y, W, area);
+	int y = LIST_Y + 2;
+	for (int i = app.top; i < p->count && y < LIST_BOTTOM; i++) {
+		draw_row(i, y, i == sel, scrolls ? W - 12 : W - 4);
+		y += row_height(i, sel);
+	}
+	pd->graphics->clearClipRect();
+
+	if (scrolls) {   // more than fits: a slim scroll bar
+		int track = area - 8, thumb = track * 3 / (p->count + 2);
+		if (thumb < 12) thumb = 12;
+		int ty = LIST_Y + 4 + (track - thumb) * sel / (p->count > 1 ? p->count - 1 : 1);
+		pd->graphics->fillRect(W - 4, LIST_Y + 4, 2, track, GRAY);
+		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorBlack);
+	}
+
+	pager_item *it = &p->items[sel];
+	if (it->answered) {
+		hint h[] = { {'V', "Move"}, {'R', "Read screen"} };
+		draw_footer(h, 2);
+	} else if (is_question(it)) {
+		hint h[] = { {'A', "Pick highlighted"}, {'B', "Dismiss"}, {'R', "Screen"} };
+		draw_footer(h, 3);
+	} else {
+		hint h[] = { {'A', "Approve"}, {'B', "Deny"}, {'R', "Read screen"} };
+		draw_footer(h, 3);
+	}
 }
 
-// The peek view: the agent's screen, wrapped, scrolled with the crank.
+// ---------------------------------------------------------------- the peek view
+
+// The screen text, tidied for these fonts: trailing blanks go, box borders
+// become ruled lines or a bar on the left, and the symbols agents use (but
+// the fonts lack) become plain ones.
+enum { PL_TEXT, PL_RULE, PL_BOXED };
+#define PEEK_MAX 900
+static char peek_text[PAGER_SCREEN_SIZE];
+static struct { const char *s; size_t cps; uint8_t kind; } plines[PEEK_MAX];
+static int peek_count, peek_built = -1;
+
+static uint32_t utf8_next(const char **p)
+{
+	const unsigned char *s = (const unsigned char *)*p;
+	uint32_t c = s[0];
+	int n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+	if (n > 1) {
+		c &= 0x3F >> (n - 1);
+		for (int i = 1; i < n; i++) {
+			if ((s[i] & 0xC0) != 0x80) { n = i; break; }
+			c = (c << 6) | (s[i] & 0x3F);
+		}
+	}
+	*p += n;
+	return c;
+}
+
+static bool is_box(uint32_t c) { return c >= 0x2500 && c <= 0x259F; }
+static bool is_vbar(uint32_t c) { return c == 0x2502 || c == 0x2503 || c == 0x2551; }
+
+static const char *plain(uint32_t c)
+{
+	switch (c) {
+	case 0x23FA: case 0x25CF: case 0x2733: case 0x273B: case 0x2722: case 0x2736: case 0x273D: return "*";
+	case 0x2022: case 0x00B7: case 0x2013: case 0x2014: return "-";
+	case 0x276F: case 0x25B6: case 0x25BA: case 0x23F5: case 0x203A: return ">";
+	case 0x25C0: case 0x2039: return "<";
+	case 0x2192: return "->";
+	case 0x2190: return "<-";
+	case 0x2191: return "^";
+	case 0x2193: return "v";
+	case 0x2713: case 0x2714: return "v";
+	case 0x2717: case 0x2718: case 0x00D7: return "x";
+	case 0x26A0: return "!";
+	case 0x23BF: case 0x00A0: return " ";
+	case 0x2550: return "=";
+	}
+	if (c >= 0x2800 && c <= 0x28FF) return "*";      // braille spinners
+	if (c >= 0x2580 && c <= 0x259F) return " ";      // block art
+	if (is_vbar(c)) return "|";
+	if (is_box(c)) return (c == 0x2500 || c == 0x2501) ? "-" : "+";
+	return NULL;
+}
+
+static void build_peek(void)
+{
+	pager *p = app.pg;
+	int width = W - 2 * MARGIN - 10;
+	char *out = peek_text, *end = peek_text + sizeof peek_text - 8;
+	peek_count = 0;
+	const char *s = p->screen;
+	while (*s && peek_count < PEEK_MAX) {
+		const char *nl = strchr(s, '\n');
+		const char *stop = nl ? nl : s + strlen(s);
+
+		// What's on this line?
+		bool text = false, boxed = false, horiz = false, vbar = false;
+		for (const char *q = s; q < stop; ) {
+			uint32_t c = utf8_next(&q);
+			if (c == ' ' || c == '\t' || c == '\r') continue;
+			if (is_box(c)) { if (is_vbar(c)) vbar = true; else horiz = true; continue; }
+			text = true;
+		}
+		if (!text) {
+			plines[peek_count].s = out;
+			plines[peek_count].cps = 0;
+			plines[peek_count].kind = horiz ? PL_RULE : vbar ? PL_BOXED : PL_TEXT;
+			peek_count++;
+			s = nl ? nl + 1 : stop;
+			continue;
+		}
+
+		// Drop a box's side borders.
+		const char *a = s, *b = stop;
+		while (a < b && (*a == ' ' || *a == '\t')) a++;
+		{
+			const char *q = a;
+			if (is_vbar(utf8_next(&q))) { boxed = true; a = q; if (a < b && *a == ' ') a++; }
+		}
+		while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+		if (boxed && b - a >= 3 && ((unsigned char)b[-3] & 0xF0) == 0xE0) {
+			const char *q = b - 3;
+			if (is_vbar(utf8_next(&q))) b -= 3;
+		}
+		while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+
+		// Copy, swapping symbols.
+		char *line = out;
+		for (const char *q = a; q < b && out < end; ) {
+			const char *from = q;
+			uint32_t c = utf8_next(&q);
+			const char *sub = c == '\t' ? " " : c < 0x80 ? NULL : plain(c);
+			if (sub) { size_t l = strlen(sub); if (out + l < end) { memcpy(out, sub, l); out += l; } }
+			else { size_t l = (size_t)(q - from); if (out + l < end) { memcpy(out, from, l); out += l; } }
+		}
+		*out++ = 0;
+
+		// Wrap it.
+		size_t left = codepoints(line);
+		const char *at = line;
+		int w = boxed ? width - 10 : width;
+		while (left > 0 && peek_count < PEEK_MAX) {
+			size_t n = fit(app.small, at, left, w), take = n;
+			if (n < left && at[byte_at(at, n)] != ' ') {   // break at the last space, if there is one
+				size_t space = 0;
+				const char *q = at;
+				for (size_t c = 0; c < n; c++) { if (*q == ' ' && c > 0) space = c; q += byte_at(q, 1); }
+				if (space > 0) n = take = space;
+			}
+			if (n == 0) n = take = 1;
+			plines[peek_count].s = at;
+			plines[peek_count].cps = n;
+			plines[peek_count].kind = boxed ? PL_BOXED : PL_TEXT;
+			peek_count++;
+			at += byte_at(at, take);
+			left -= take;
+			if (left > 0 && *at == ' ') { at++; left--; }
+		}
+		s = nl ? nl + 1 : stop;
+	}
+	while (peek_count > 0 && plines[peek_count - 1].kind == PL_TEXT && plines[peek_count - 1].cps == 0) peek_count--;
+	peek_built = p->screen_serial;
+}
+
 static void draw_peek(void)
 {
 	pager *p = app.pg;
 	int sel = find_item(app.peek_of);
 	pager_item *it = sel >= 0 ? &p->items[sel] : NULL;
-	char title[160];
-	snprintf(title, sizeof title, "%s", it && it->title[0] ? it->title : app.peek_of);
-	draw_header(title, it ? (it->answered ? "answered" : "waiting") : "no longer waiting");
+	const char *name = it ? item_name(it) : app.peek_of;
+	draw_header(name, NULL, it ? (it->answered ? "answered" : "waiting") : "moved on");
 
+	hint back[] = { {'L', "Back"} };
 	if (p->screen_serial == app.peek_serial) {
-		draw_message("Reading the screen…");
-		draw_footer("left: back");
+		peek_built = -1;   // serials restart after a reconnect, so don't trust the old layout
+		spinner(W / 2, 100, 14);
+		draw_text(app.small, "Reading the screen…", (W - width_of(app.small, "Reading the screen…")) / 2, 128, kColorBlack);
+		draw_footer(back, 1);
+		return;
+	}
+	if (peek_built != p->screen_serial) build_peek();
+
+	int top_y = LIST_Y + 2, shown = (LIST_BOTTOM - top_y) / PITCH;
+	int max_top = peek_count > shown ? peek_count - shown : 0;
+	if (app.peek_top < 0 || app.peek_top > max_top) app.peek_top = max_top;
+
+	for (int i = 0; i < shown && app.peek_top + i < peek_count; i++) {
+		int k = app.peek_top + i, y = top_y + i * PITCH;
+		if (plines[k].kind == PL_RULE) {
+			pd->graphics->drawLine(MARGIN, y + 10, W - MARGIN - 10, y + 10, 1, kColorBlack);
+		} else if (plines[k].kind == PL_BOXED) {
+			pd->graphics->fillRect(MARGIN, y, 2, PITCH, kColorBlack);
+			draw_cps(app.small, plines[k].s, plines[k].cps, MARGIN + 10, y, kColorBlack);
+		} else {
+			draw_cps(app.small, plines[k].s, plines[k].cps, MARGIN, y, kColorBlack);
+		}
+	}
+
+	if (peek_count > shown) {
+		int track = LIST_BOTTOM - LIST_Y - 8, thumb = track * shown / peek_count;
+		if (thumb < 12) thumb = 12;
+		int ty = LIST_Y + 4 + (max_top ? (track - thumb) * app.peek_top / max_top : 0);
+		pd->graphics->fillRect(W - 4, LIST_Y + 4, 2, track, GRAY);
+		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorBlack);
+	}
+
+	if (!it || it->answered) {
+		hint h[] = { {'L', "Back"}, {'C', "Scroll"} };
+		draw_footer(h, 2);
+	} else if (is_question(it)) {
+		hint h[] = { {'A', "Pick highlighted"}, {'B', "Dismiss"}, {'L', "Back"} };
+		draw_footer(h, 3);
+	} else {
+		hint h[] = { {'A', "Approve"}, {'B', "Deny"}, {'L', "Back"}, {'C', "Scroll"} };
+		draw_footer(h, 4);
+	}
+}
+
+// ---------------------------------------------------------------- setup
+
+#define FORM_W   (KB_X - 2 * MARGIN)
+#define FIELD_Y(i) (32 + (i) * 46)
+#define BUTTON_Y   (FIELD_Y(F_CONNECT) + 2)
+
+#ifdef DEMO
+static bool demo_steady_caret;   // so frame dumps always catch the caret
+#endif
+
+static bool caret_on(void)
+{
+#ifdef DEMO
+	if (demo_steady_caret) return true;
+#endif
+	return (now() / 500) % 2 == 0;
+}
+
+static void draw_dots(int n, int x, int y, LCDColor c)
+{
+	int max = (FORM_W - 24) / 10;
+	if (n > max) n = max;
+	for (int i = 0; i < n; i++) pd->graphics->fillEllipse(x + i * 10, y, 7, 7, 0, 360, c);
+}
+
+// First-time setup: three fields and a button, all left of x = 222 so the
+// keyboard, which slides in from the right, never covers them.
+static void draw_setup(void)
+{
+	draw_header("Chaperone", app.keyboard ? NULL : "Set up", NULL);
+	static const char *labels[] = { "Mac address", "User name on the Mac", "Mac password" };
+	const char *values[] = { app.host, app.user, app.password };
+
+	for (int i = 0; i < F_CONNECT; i++) {
+		int y = FIELD_Y(i), by = y + 15;
+		bool editing = app.editing && app.edit_field == i;
+		bool focused = !app.editing && app.field == i;
+		const char *v = editing ? app.draft : values[i];
+		draw_text(app.tiny, labels[i], MARGIN, y, kColorBlack);
+		LCDColor c = focused ? kColorWhite : kColorBlack;
+		if (focused) pd->graphics->fillRoundRect(MARGIN, by, FORM_W, 26, 4, kColorBlack);
+		else pd->graphics->drawRoundRect(MARGIN, by, FORM_W, 26, 4, editing ? 2 : 1, kColorBlack);
+
+		int tx = MARGIN + 8, end = tx;
+		if (i == F_PASSWORD && v[0]) {
+			int n = (int)strlen(v);
+			draw_dots(n, tx, by + 10, c);
+			end = tx + (n > (FORM_W - 24) / 10 ? (FORM_W - 24) / 10 : n) * 10;
+		} else if (v[0]) {
+			end = tx + (editing ? draw_line_end(app.small, v, tx, by + 3, FORM_W - 22, c)
+			                    : draw_line(app.small, v, tx, by + 3, FORM_W - 16, c));
+		} else if (focused) {
+			draw_text(app.small, "Press Ⓐ to type", tx, by + 3, kColorWhite);
+		}
+		if (editing && caret_on()) pd->graphics->fillRect(end + 1, by + 4, 2, 18, kColorBlack);
+	}
+
+	bool on = !app.editing && app.field == F_CONNECT;
+	if (on) pd->graphics->fillRoundRect(MARGIN, BUTTON_Y, FORM_W, 28, 14, kColorBlack);
+	else pd->graphics->drawRoundRect(MARGIN, BUTTON_Y, FORM_W, 28, 14, 2, kColorBlack);
+	draw_text(app.bold, "Connect", MARGIN + (FORM_W - width_of(app.bold, "Connect")) / 2, BUTTON_Y + 4,
+	          on ? kColorWhite : kColorBlack);
+
+	if (app.keyboard || app.editing) {   // a short reminder under the form; the help is behind the keyboard
+		static const char *short_hints[] = {
+			"Like 192.168.1.20",
+			"Find it with whoami",
+			"Used once, never saved",
+		};
+		int f = app.editing ? app.edit_field : app.field;
+		if (f < F_CONNECT) draw_para(app.small, short_hints[f], MARGIN, BUTTON_Y + 36, FORM_W, 1, kColorBlack, kAlignTextLeft);
 		return;
 	}
 
-	// Wrap the screen text into display lines.
-	static struct { const char *s; size_t cps; } lines[800];
-	int count = 0;
-	int width = W - 16;
-	const char *s = p->screen;
-	while (*s && count < 800) {
-		const char *nl = strchr(s, '\n');
-		size_t bytes = nl ? (size_t)(nl - s) : strlen(s);
-		char seg[1024];
-		if (bytes >= sizeof seg) bytes = sizeof seg - 1;
-		memcpy(seg, s, bytes);
-		seg[bytes] = 0;
-		size_t left = codepoints(seg);
-		const char *at = s;
-		if (left == 0) { lines[count].s = at; lines[count].cps = 0; count++; }
-		while (left > 0 && count < 800) {
-			size_t n = fit(app.small, at, left, width);
-			if (n == 0) n = 1;
-			lines[count].s = at;
-			lines[count].cps = n;
-			count++;
-			at += byte_at(at, n);
-			left -= n;
-		}
-		s = nl ? nl + 1 : s + strlen(s);
+	static const char *hints[] = {
+		"Your Mac's IP address, from System Settings > Wi-Fi > Details.\n\nTurn on Remote Login in General > Sharing.",
+		"Your short user name on the Mac.\n\nTo check, run whoami in Terminal.",
+		"Used once, to add this Playdate's own key to the Mac.\n\nIt isn't saved here.",
+		"Next you'll check the Mac's fingerprint.\n\nYour password is sent only after that.",
+	};
+	int px = KB_X + 6, pw = W - MARGIN - px;
+	if (app.form_error[0]) {
+		int ey = FIELD_Y(0);
+		pd->graphics->fillRoundRect(px, ey, pw, BUTTON_Y + 28 - ey, 6, kColorBlack);
+		pd->graphics->fillTriangle(px + 19, ey + 8, px + 30, ey + 27, px + 8, ey + 27, kColorWhite);
+		pd->graphics->fillRect(px + 18, ey + 14, 3, 7, kColorBlack);
+		pd->graphics->fillRect(px + 18, ey + 23, 3, 2, kColorBlack);
+		draw_para(app.bold, app.form_error, px + 10, ey + 36, pw - 20, 6, kColorWhite, kAlignTextLeft);
+	} else {
+		pd->graphics->fillRect(KB_X - 1, FIELD_Y(0), 2, BUTTON_Y + 28 - FIELD_Y(0), GRAY);
+		draw_para(app.small, hints[app.field], px + 4, FIELD_Y(0) - 2, pw - 4, 9, kColorBlack, kAlignTextLeft);
 	}
-	while (count > 0 && lines[count - 1].cps == 0) count--;   // blank lines at the bottom
-
-	int line_h = pd->graphics->getFontHeight(app.small) + 2;
-	int shown = (H - 24 - 30) / line_h;
-	int max_top = count > shown ? count - shown : 0;
-	if (app.peek_top < 0 || app.peek_top > max_top) app.peek_top = max_top;
-
-	pd->graphics->setFont(app.small);
-	for (int i = 0; i < shown && app.peek_top + i < count; i++)
-		pd->graphics->drawText(lines[app.peek_top + i].s, lines[app.peek_top + i].cps, kUTF8Encoding,
-		                       8, 30 + i * line_h);
-	draw_footer(it ? "Ⓐ approve   Ⓑ deny   left: back   crank scrolls" : "left: back");
+	hint edit[] = { {'A', "Edit"}, {'V', "Move"} }, go[] = { {'A', "Connect"}, {'V', "Move"} };
+	draw_footer(app.field == F_CONNECT ? go : edit, 2);
 }
 
-// First-time setup: three fields and a button. Kept to the left half so
-// the keyboard, which slides in from the right, doesn't hide it.
-static void draw_setup(void)
+// ---------------------------------------------------------------- fingerprint
+
+// The host key check. The fingerprint is drawn in a monospaced face at
+// twice its size, so I, l and 1, and O and 0, can't be mistaken.
+static void draw_big_mono(const char *s, size_t cps, int x, int y)
 {
-	draw_header("Chaperone", "set up");
-	static const char *labels[] = { "Mac address", "User name on the Mac", "Mac password" };
-	const char *values[] = { app.host, app.user, NULL };
-	char dots[32], typing[140];   // the bold font has no bullet, so stars
-	size_t pw = strlen(app.editing && app.edit_field == F_PASSWORD ? app.draft : app.password);
-	if (pw > 20) pw = 20;
-	memset(dots, '*', pw);
-	dots[pw] = 0;
-	values[F_PASSWORD] = dots;
-	if (app.editing) {
-		snprintf(typing, sizeof typing, "%s|", app.edit_field == F_PASSWORD ? dots : app.draft);
-		values[app.edit_field] = typing;
-	}
-
-	for (int i = 0; i < F_CONNECT; i++) {
-		int y = 30 + i * 42;
-		if (i == app.field) {
-			pd->graphics->fillRect(0, y - 2, 216, 40, kColorBlack);
-			pd->graphics->setDrawMode(kDrawModeFillWhite);
-		}
-		draw_line(app.small, labels[i], 8, y, 200);
-		if (values[i][0]) draw_line(app.bold, values[i], 8, y + 17, 200);
-		else draw_line(app.small, "not set", 8, y + 19, 200);
-		pd->graphics->setDrawMode(kDrawModeCopy);
-	}
-	int y = 30 + F_CONNECT * 42;
-	if (app.field == F_CONNECT) {
-		pd->graphics->fillRect(0, y - 2, 216, 26, kColorBlack);
-		pd->graphics->setDrawMode(kDrawModeFillWhite);
-	}
-	draw_line(app.bold, "Connect", 8, y + 2, 200);
-	pd->graphics->setDrawMode(kDrawModeCopy);
-
-	static const char *hints[] = {
-		"The Mac's IP address: System Settings > Wi-Fi > Details. Remote Login must be on (General > Sharing).",
-		"Your short user name on the Mac. In Terminal, whoami shows it.",
-		"Used once, to put this Playdate's own key on the Mac. It isn't saved.",
-		"Next you'll check the Mac's fingerprint before the password is sent.",
-	};
-	if (!app.keyboard)
-		draw_wrapped(app.small, app.form_error[0] ? app.form_error : hints[app.field],
-		             228, 34, W - 236, 170, kWrapWord, kAlignTextLeft);
-	if (!app.keyboard) draw_footer(app.field == F_CONNECT ? "Ⓐ connect   up/down to move" : "Ⓐ edit   up/down to move");
+	if (!app.fp_line) app.fp_line = pd->graphics->newBitmap(8 * 24, 16, kColorClear);
+	if (!app.fp_line) { draw_cps(app.mono, s, cps, x, y, kColorBlack); return; }
+	pd->graphics->clearBitmap(app.fp_line, kColorClear);
+	pd->graphics->pushContext(app.fp_line);
+	draw_cps(app.mono, s, cps, 0, 0, kColorBlack);
+	pd->graphics->popContext();
+	pd->graphics->drawScaledBitmap(app.fp_line, x, y, 2.0f, 2.0f);
 }
 
 static void draw_fingerprint(void)
 {
 	char fp[52];
 	ssh_fingerprint(app.ssh, fp);
-	draw_header("Is this your Mac?", app.cfg.host);
-	draw_wrapped(app.bold, fp, 12, 40, W - 24, 50, kWrapCharacter, kAlignTextLeft);
-	draw_wrapped(app.small,
-	             "Check it on the Mac: in Terminal, run\nssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub\n"
-	             "and compare. Your password is only sent if you say yes.",
-	             12, 100, W - 24, 100, kWrapWord, kAlignTextLeft);
-	draw_footer("Ⓐ yes, it matches   Ⓑ cancel");
+	draw_header("Is this your Mac?", app.cfg.host, NULL);
+
+	int bx = MARGIN, by = 32, bw = W - 2 * MARGIN, bh = 80;
+	pd->graphics->drawRoundRect(bx, by, bw, bh, 6, 2, kColorBlack);
+	pd->graphics->fillRect(bx + 12, by - 2, width_of(app.tiny, "SHA256:") + 8, 4, kColorWhite);
+	draw_text(app.tiny, "SHA256:", bx + 16, by - 7, kColorBlack);
+	const char *hash = fp + 7;      // after "SHA256:"
+	size_t n = codepoints(hash), first = (n + 1) / 2;
+	int lx = bx + (bw - (int)first * 16) / 2;
+	draw_big_mono(hash, first, lx, by + 12);
+	draw_big_mono(hash + byte_at(hash, first), n - first, lx, by + 42);
+
+	draw_text(app.small, "On the Mac, run this in Terminal and compare:", MARGIN, 118, kColorBlack);
+	draw_text(app.mono, "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub", MARGIN, 140, kColorBlack);
+	draw_para(app.bold, "Your password is sent only if you press Ⓐ. If anything differs, press Ⓑ.",
+	          MARGIN, 164, W - 2 * MARGIN, 2, kColorBlack, kAlignTextLeft);
+	hint h[] = { {'A', "It matches, send password"}, {'B', "Cancel"} };
+	draw_footer(h, 2);
 }
+
+// ---------------------------------------------------------------- screens
 
 static void draw(void)
 {
@@ -710,11 +1302,43 @@ static void draw(void)
 		if (app.peek) draw_peek(); else draw_list();
 		return;
 	}
-	draw_header("Chaperone", app.pairing ? "setting up" : app.phase == BROKEN ? "stopped" : "offline");
-	if (app.pairing && app.phase == RUNNING && app.ssh->state >= SSH_AUTH)
-		draw_message("Logging in and installing this Playdate's key…");
-	else
-		draw_message(app.message);
+
+	static const char *why_net = "Chaperone needs it to reach your Mac.";
+	if (app.phase == BROKEN) {
+		draw_header("Chaperone", "Stopped", NULL);
+		draw_status('!', "Chaperone stopped", app.message, 0);
+		return;
+	}
+	if (app.pairing) {
+		draw_header("Chaperone", "Setting up", NULL);
+		if (app.phase == RUNNING && app.ssh->state >= SSH_AUTH)
+			draw_status('s', "Adding this Playdate's key…", "Logging in with your password, once.", 0);
+		else if (app.phase == ASKING)
+			draw_status('w', app.message, why_net, 0);
+		else
+			draw_status('s', app.message, NULL, 0);
+		return;
+	}
+	const char *nl = strchr(app.message, '\n');
+	if (app.phase == DOWN && nl) {   // disconnect(): the reason, then a retry
+		char why[200];
+		snprintf(why, sizeof why, "%.*s", (int)(nl - app.message), app.message);
+		draw_header("Chaperone", "Offline", NULL);
+		int by = draw_status('o', "Not connected", why, 34) + 12;
+		int left = (int)(app.retry_at - now());
+		if (left < 0) left = 0;
+		if (left > RETRY_MS) left = RETRY_MS;
+		int bw = 120, bx = (W - bw) / 2;
+		pd->graphics->drawRoundRect(bx, by, bw, 8, 4, 1, kColorBlack);
+		pd->graphics->fillRoundRect(bx, by, bw - bw * left / RETRY_MS, 8, 4, kColorBlack);
+		char again[40];
+		snprintf(again, sizeof again, "Trying again in %d s", (left + 999) / 1000);
+		draw_text(app.tiny, again, (W - width_of(app.tiny, again)) / 2, by + 12, kColorBlack);
+		return;
+	}
+	draw_header("Chaperone", app.phase == ASKING ? "Permission" : "Connecting", NULL);
+	if (app.phase == ASKING) draw_status('w', app.message, why_net, 0);
+	else draw_status('s', app.message, NULL, 0);
 }
 
 // ---------------------------------------------------------------- input
@@ -834,8 +1458,29 @@ static void on_menu_setup(void *ud)
 	app.reset_requested = true;
 }
 
+#ifdef FRAME_DUMP
+// Test builds only: saves the screen as a PBM in the data folder.
+static void dump_frame(const char *name)
+{
+	static uint8_t pbm[16 + 50 * H];
+	int n = snprintf((char *)pbm, 16, "P4\n%d %d\n", W, H);
+	const uint8_t *frame = pd->graphics->getFrame();
+	for (int y = 0; y < H; y++)
+		for (int x = 0; x < 50; x++) pbm[n + y * 50 + x] = (uint8_t)~frame[y * LCD_ROWSIZE + x];
+	write_file(name, pbm, n + 50 * H);
+}
+#endif
+
+#ifdef DEMO
+#include "demo.inc"
+#endif
+
 static void update(void)
 {
+#ifdef DEMO
+	demo_update();
+	return;
+#endif
 	stir();
 	if (app.reset_requested) {
 		app.reset_requested = false;
@@ -878,12 +1523,7 @@ static void update(void)
 	// Test builds only: save the screen as frame.pbm twice a second.
 	static uint32_t last_dump;
 	if ((int32_t)(now() - last_dump) > 500) {
-		static uint8_t pbm[16 + 50 * H];
-		int n = snprintf((char *)pbm, 16, "P4\n%d %d\n", W, H);
-		const uint8_t *frame = pd->graphics->getFrame();
-		for (int y = 0; y < H; y++)
-			for (int x = 0; x < 50; x++) pbm[n + y * 50 + x] = (uint8_t)~frame[y * LCD_ROWSIZE + x];
-		write_file("frame.pbm", pbm, n + 50 * H);
+		dump_frame("frame.pbm");
 		last_dump = now();
 	}
 #endif
@@ -957,14 +1597,25 @@ static void setup(void)
 	crypto_blake2b_init(&app.pool, 64);
 	app.want_text = -1;
 	const char *err;
-	app.bold = pd->graphics->loadFont("/System/Fonts/Asheville-Sans-14-Bold.pft", &err);
 	app.small = pd->graphics->loadFont("/System/Fonts/Roobert-11-Medium.pft", &err);
+	app.bold = pd->graphics->loadFont("/System/Fonts/Roobert-11-Bold.pft", &err);
+	app.tiny = pd->graphics->loadFont("/System/Fonts/Roobert-10-Bold.pft", &err);
+	app.big = pd->graphics->loadFont("/System/Fonts/Roobert-20-Medium.pft", &err);
+	app.mono = pd->graphics->loadFont("fonts/Roobert-11-Mono-Condensed", &err);   // bundled: not a system font
+	if (!app.bold) app.bold = app.small;
+	if (!app.tiny) app.tiny = app.small;
+	if (!app.big) app.big = app.bold;
+	if (!app.mono) app.mono = app.small;
 	app.ssh = pd->system->realloc(NULL, sizeof *app.ssh);
 	app.pg = pd->system->realloc(NULL, sizeof *app.pg);
 	if (!app.ssh || !app.pg) { broken("%s", "Out of memory."); return; }
 	memset(app.ssh, 0, sizeof *app.ssh);
 	pager_init(app.pg, NULL, NULL);
 	pd->system->addMenuItem("set up again", on_menu_setup, NULL);
+#ifdef DEMO
+	demo_start();
+	return;
+#endif
 
 	char text[2048];
 	int n = read_file("config.txt", text, sizeof text);
