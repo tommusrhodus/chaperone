@@ -111,8 +111,10 @@ static bool write_file(const char *name, const void *buf, int len)
 	return n == len && c == 0;
 }
 
-// One line to the console and to log.txt in the data folder (which can be
-// read on the Mac through pdutil datadisk). Never pass secrets here.
+// One line to the console. Builds with LOG_FILE defined also append it to
+// log.txt in the data folder, which can be read on the Mac through pdutil
+// datadisk: `make EXTRA_DEFS=-DLOG_FILE` for the device, or -DLOG_FILE in
+// DYLIB_FLAGS for the Simulator. Never pass secrets here.
 static void say(const char *fmt, ...)
 {
 	char line[256];
@@ -121,6 +123,7 @@ static void say(const char *fmt, ...)
 	vsnprintf(line, sizeof line, fmt, ap);
 	va_end(ap);
 	pd->system->logToConsole("chaperone: %s", line);
+#ifdef LOG_FILE
 	SDFile *f = pd->file->open("log.txt", kFileAppend);
 	if (f) {
 		char stamp[16];
@@ -130,6 +133,7 @@ static void say(const char *fmt, ...)
 		pd->file->write(f, "\n", 1);
 		pd->file->close(f);
 	}
+#endif
 }
 
 static void broken(const char *fmt, const char *detail)

@@ -1,6 +1,6 @@
 name=Chaperone
 author=Local build
-description=See which herdr agents are waiting, and approve or deny them.
+description=Answer your herdr agents: approve, deny, pick an option, or reply yes or no.
 bundleID=io.github.tommusrhodus.chaperone
 version=0.1
 buildNumber=1
