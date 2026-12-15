@@ -1,0 +1,5 @@
+build/
+Chaperone.pdx/
+Source/pdex.*
+*.dSYM/
+build-mac/
