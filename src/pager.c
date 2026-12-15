@@ -194,6 +194,167 @@ void pager_answer(pager *p, int index, bool approve)
 	set_note(p, note);
 }
 
+void pager_pick(pager *p, int index, int from, int to, const char *label)
+{
+	if (index < 0 || index >= p->count || from < 0 || to < 0 ||
+	    from >= PAGER_MAX_OPTIONS || to >= PAGER_MAX_OPTIONS) return;
+	pager_item *it = &p->items[index];
+	if (it->answered || it->finished) return;
+	char addr[100], params[300];
+	escape(addr, sizeof addr, it->address);
+	int n = snprintf(params, sizeof params, "{\"terminal\":\"%s\",\"keys\":[", addr);
+	for (int i = from; i != to; i += to > from ? 1 : -1)
+		n += snprintf(params + n, sizeof params - (size_t)n, "\"%s\",", to > from ? "down" : "up");
+	snprintf(params + n, sizeof params - (size_t)n, "\"enter\"]}");
+	p->keys_id = request(p, "terminal.keys", params);
+	it->answered = true;
+	char note[200];
+	snprintf(note, sizeof note, "Picking: %s", label);
+	set_note(p, note);
+}
+
+void pager_reply(pager *p, int index, const char *text)
+{
+	if (index < 0 || index >= p->count) return;
+	pager_item *it = &p->items[index];
+	if (it->answered || !it->finished) return;
+	char addr[100], body[100], params[300];
+	escape(addr, sizeof addr, it->address);
+	escape(body, sizeof body, text);
+	snprintf(params, sizeof params, "{\"terminal\":\"%s\",\"text\":\"%s\"}", addr, body);
+	p->keys_id = request(p, "terminal.send", params);
+	it->answered = true;
+	char note[200];
+	snprintf(note, sizeof note, "Saying %s: %s", text, it->title[0] ? it->title : it->address);
+	set_note(p, note);
+}
+
+// ---------------------------------------------------------------- menus
+
+static bool is_vbar3(const char *s)   // │ ┃ ║
+{
+	return !memcmp(s, "\xE2\x94\x82", 3) || !memcmp(s, "\xE2\x94\x83", 3) || !memcmp(s, "\xE2\x95\x91", 3);
+}
+
+// If the line [s, end) is "N. label", after blanks, a box's left border and
+// an optional cursor (❯ › >), returns N and sets the label; otherwise 0.
+static int option_line(const char *s, const char *end, bool *cursor, const char **label, const char **label_end)
+{
+	*cursor = false;
+	while (s < end && (*s == ' ' || *s == '\t')) s++;
+	if (end - s >= 3 && is_vbar3(s)) { s += 3; while (s < end && *s == ' ') s++; }
+	if (end - s >= 3 && (!memcmp(s, "\xE2\x9D\xAF", 3) || !memcmp(s, "\xE2\x80\xBA", 3))) { *cursor = true; s += 3; }
+	else if (s < end && *s == '>') { *cursor = true; s++; }
+	if (*cursor) {
+		if (s >= end || *s != ' ') return 0;
+		while (s < end && *s == ' ') s++;
+	}
+	int n = 0, digits = 0;
+	while (s < end && *s >= '0' && *s <= '9' && digits < 2) { n = n * 10 + (*s++ - '0'); digits++; }
+	if (!digits || end - s < 2 || s[0] != '.' || s[1] != ' ') return 0;
+	s += 2;
+	while (s < end && *s == ' ') s++;
+	const char *e = end;
+	while (e > s && (e[-1] == ' ' || e[-1] == '\r' || e[-1] == '\t')) e--;
+	if (e - s >= 3 && is_vbar3(e - 3)) { e -= 3; while (e > s && e[-1] == ' ') e--; }
+	if (e == s) return 0;
+	*label = s;
+	*label_end = e;
+	return n;
+}
+
+static void copy_label(char *out, size_t cap, const char *s, const char *e)
+{
+	size_t n = 0;
+	while (s < e) {
+		unsigned char c = (unsigned char)*s;
+		size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+		if (s + len > e || n + len >= cap) break;
+		memcpy(out + n, s, len);
+		n += len;
+		s += len;
+	}
+	out[n] = 0;
+}
+
+#define MENU_LINES 400   // the last lines of the screen that are searched
+#define MENU_GAP   6     // most lines between options (descriptions, rules)
+
+bool pager_find_options(const char *screen, pager_options *o)
+{
+	static const char *at[MENU_LINES + 1];   // line starts; static: big
+	memset(o, 0, sizeof *o);
+	size_t total = strlen(screen);
+	const char *end = screen + total;
+
+	// The last MENU_LINES lines.
+	const char *first = end;
+	int lines = 0;
+	while (first > screen && lines < MENU_LINES) {
+		first--;
+		if (first > screen && first[-1] == '\n') lines++;
+	}
+	lines = 0;
+	for (const char *s = first; s < end && lines < MENU_LINES; ) {
+		at[lines++] = s;
+		const char *nl = memchr(s, '\n', (size_t)(end - s));
+		s = nl ? nl + 1 : end;
+	}
+	at[lines] = end;
+#define LINE_END(i) (at[(i) + 1] > at[(i)] && at[(i) + 1][-1] == '\n' ? at[(i) + 1] - 1 : at[(i) + 1])
+
+	// The cursor: the lowest "❯ N." line.
+	bool cur;
+	const char *l, *le;
+	int c_line = -1, c_num = 0;
+	for (int i = lines - 1; i >= 0 && c_line < 0; i--) {
+		int n = option_line(at[i], LINE_END(i), &cur, &l, &le);
+		if (n && cur) { c_line = i; c_num = n; }
+	}
+	if (c_line < 0 || c_num < 1 || c_num > PAGER_MAX_OPTIONS) return false;
+	option_line(at[c_line], LINE_END(c_line), &cur, &l, &le);
+	copy_label(o->label[c_num - 1], PAGER_OPTION_SIZE, l, le);
+
+	// Up to option 1.
+	int want = c_num - 1, gap = 0, top = c_line;
+	for (int i = c_line - 1; i >= 0 && want >= 1; i--) {
+		int n = option_line(at[i], LINE_END(i), &cur, &l, &le);
+		if (n == want && !cur) {
+			copy_label(o->label[n - 1], PAGER_OPTION_SIZE, l, le);
+			top = i;
+			want--;
+			gap = 0;
+		} else if (n) {
+			break;
+		} else if (++gap > MENU_GAP) {
+			break;
+		}
+	}
+	if (want != 0) return false;
+
+	// Down from the cursor.
+	want = c_num + 1;
+	gap = 0;
+	for (int i = c_line + 1; i < lines && want <= PAGER_MAX_OPTIONS; i++) {
+		int n = option_line(at[i], LINE_END(i), &cur, &l, &le);
+		if (n == want && !cur) {
+			copy_label(o->label[n - 1], PAGER_OPTION_SIZE, l, le);
+			want++;
+			gap = 0;
+		} else if (n) {
+			break;
+		} else if (++gap > MENU_GAP) {
+			break;
+		}
+	}
+#undef LINE_END
+	if (want - 1 < 2) { memset(o, 0, sizeof *o); return false; }
+	o->count = want - 1;
+	o->cursor = c_num - 1;
+	o->start = (size_t)(at[top] - screen);
+	return true;
+}
+
 void pager_read_screen(pager *p, int index)
 {
 	if (index < 0 || index >= p->count) return;
@@ -214,27 +375,52 @@ static void take_list(pager *p, const doc *d, int terminals)
 
 	p->count = 0;
 	p->agents = 0;
-	int j = terminals + 1;
-	for (int k = 0; k < d->t[terminals].size && j < d->count; k++, j = skip(d, j)) {
-		if (!tok_is(d, get(d, j, "state"), "live")) continue;
-		int status = get(d, j, "status");
-		if (status < 0 || d->t[status].type != JSMN_OBJECT) continue;
-		p->agents++;
-		if (!tok_is(d, get(d, status, "state"), "blocked")) continue;
-		if (p->count == PAGER_MAX_ITEMS) continue;
+	int finished_from = 0;
+	for (int pass = 0; pass < 2; pass++) {   // blocked ones, then finished ones
+		if (pass == 1) finished_from = p->count;
+		int j = terminals + 1;
+		for (int k = 0; k < d->t[terminals].size && j < d->count; k++, j = skip(d, j)) {
+			if (!tok_is(d, get(d, j, "state"), "live")) continue;
+			int status = get(d, j, "status");
+			if (status < 0 || d->t[status].type != JSMN_OBJECT) continue;
+			if (pass == 0) p->agents++;
+			int state = get(d, status, "state");
+			uint64_t turn = get_u64(d, get(d, j, "turn"));
+			if (pass == 0 && !tok_is(d, state, "blocked")) continue;
+			if (pass == 1) {
+				if (!tok_is(d, state, "done") && !tok_is(d, state, "idle")) continue;
+				int parent = get(d, j, "parent");   // a helper: the agent that started it answers it
+				if (parent >= 0 && d->t[parent].type == JSMN_STRING) continue;
+				char seen[24];
+				get_text(d, get(d, get(d, j, "labels"), "herdr.seen"), seen, sizeof seen);
+				uint64_t read = 0;
+				for (const char *c = seen; *c >= '0' && *c <= '9'; c++) read = read * 10 + (uint64_t)(*c - '0');
+				if (turn <= read) continue;
+			}
+			if (p->count == PAGER_MAX_ITEMS) continue;
 
-		pager_item *it = &p->items[p->count++];
-		memset(it, 0, sizeof *it);
-		get_text(d, get(d, j, "address"), it->address, sizeof it->address);
-		get_text(d, get(d, j, "title"), it->title, sizeof it->title);
-		get_text(d, get(d, status, "app"), it->app, sizeof it->app);
-		get_text(d, get(d, status, "kind"), it->kind, sizeof it->kind);
-		get_text(d, get(d, status, "msg"), it->msg, sizeof it->msg);
-		it->status_ms = get_u64(d, get(d, j, "status_ms"));
-		for (int o = 0; o < old_count; o++) {
-			if (old[o].answered && old[o].status_ms == it->status_ms &&
-			    strcmp(old[o].address, it->address) == 0) it->answered = true;
+			pager_item *it = &p->items[p->count++];
+			memset(it, 0, sizeof *it);
+			get_text(d, get(d, j, "address"), it->address, sizeof it->address);
+			get_text(d, get(d, j, "title"), it->title, sizeof it->title);
+			get_text(d, get(d, status, "app"), it->app, sizeof it->app);
+			get_text(d, get(d, status, "kind"), it->kind, sizeof it->kind);
+			get_text(d, get(d, status, "msg"), it->msg, sizeof it->msg);
+			it->status_ms = get_u64(d, get(d, j, "status_ms"));
+			it->turn = turn;
+			it->finished = pass == 1;
+			for (int o = 0; o < old_count; o++) {
+				if (old[o].answered && old[o].status_ms == it->status_ms &&
+				    strcmp(old[o].address, it->address) == 0) it->answered = true;
+			}
 		}
+	}
+	// Finished ones: newest first.
+	for (int a = finished_from + 1; a < p->count; a++) {
+		pager_item t = p->items[a];
+		int b = a;
+		for (; b > finished_from && p->items[b - 1].status_ms < t.status_ms; b--) p->items[b] = p->items[b - 1];
+		p->items[b] = t;
 	}
 	p->have_list = true;
 }

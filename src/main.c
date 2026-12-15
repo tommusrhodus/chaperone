@@ -73,6 +73,11 @@ static struct {
 	char peek_of[48];
 	int  peek_serial;
 	int  peek_top;
+	uint64_t peek_turn;       // the turn it was on when opened (finished agents)
+	pager_options opts;       // the menu on the screen, if any
+	int  opts_serial;         // the screen they were read from
+	int  pick;                // the highlighted option
+	int  opt_top;             // first option shown
 	float crank;
 
 	int      note_serial;
@@ -626,6 +631,10 @@ static void icon_kind(const pager_item *it, int x, int y, LCDColor c)
 	if (it->answered) {                                   // a tick
 		pd->graphics->drawLine(x + 2, y + 8, x + 6, y + 12, 3, c);
 		pd->graphics->drawLine(x + 6, y + 12, x + 14, y + 3, 3, c);
+	} else if (it->finished) {                            // a speech bubble with "..."
+		pd->graphics->fillRoundRect(x, y, 16, 13, 4, c);
+		pd->graphics->fillTriangle(x + 3, y + 11, x + 9, y + 11, x + 3, y + 16, c);
+		for (int i = 0; i < 3; i++) pd->graphics->fillRect(x + 3 + i * 4, y + 5, 2, 2, other(c));
 	} else if (!strcmp(it->kind, "question")) {           // a speech bubble with "?"
 		pd->graphics->fillRoundRect(x, y, 16, 13, 4, c);
 		pd->graphics->fillTriangle(x + 3, y + 11, x + 9, y + 11, x + 3, y + 16, c);
@@ -759,7 +768,7 @@ static void draw_footer(const hint *hints, int n)
 			pd->graphics->fillTriangle(x + 7, FOOT_Y + 4, x + 15, FOOT_Y + 19, x - 1, FOOT_Y + 19, kColorWhite);
 			pd->graphics->fillRect(x + 6, FOOT_Y + 9, 3, 5, kColorBlack);
 			pd->graphics->fillRect(x + 6, FOOT_Y + 15, 3, 2, kColorBlack);
-		} else if (!strncmp(t, "Denying", 7)) {
+		} else if (!strncmp(t, "Denying", 7) || !strncmp(t, "Saying no", 9)) {
 			pd->graphics->drawLine(x + 2, FOOT_Y + 6, x + 12, FOOT_Y + 16, 3, kColorWhite);
 			pd->graphics->drawLine(x + 12, FOOT_Y + 6, x + 2, FOOT_Y + 16, 3, kColorWhite);
 		} else {
@@ -841,6 +850,7 @@ static const char *item_detail(const pager_item *it)
 {
 	if (it->answered) return "Answered. Waiting for it to move on…";
 	if (it->msg[0]) return it->msg;
+	if (it->finished) return "Finished its turn. Read it, then say yes or no.";
 	if (!strcmp(it->kind, "permission")) return "Wants your permission to go on.";
 	if (!strcmp(it->kind, "question")) return "Has a question for you.";
 	if (!strcmp(it->kind, "auth")) return "Needs you to sign in.";
@@ -958,8 +968,11 @@ static void draw_list(void)
 	if (it->answered) {
 		hint h[] = { {'V', "Move"}, {'R', "Read screen"} };
 		draw_footer(h, 2);
+	} else if (it->finished) {
+		hint h[] = { {'A', "Read and reply"}, {'V', "Move"} };
+		draw_footer(h, 2);
 	} else if (is_question(it)) {
-		hint h[] = { {'A', "Pick highlighted"}, {'B', "Dismiss"}, {'R', "Screen"} };
+		hint h[] = { {'A', "See options"}, {'B', "Dismiss"}, {'V', "Move"} };
 		draw_footer(h, 3);
 	} else {
 		hint h[] = { {'A', "Approve"}, {'B', "Deny"}, {'R', "Read screen"} };
@@ -977,6 +990,7 @@ enum { PL_TEXT, PL_RULE, PL_BOXED };
 static char peek_text[PAGER_SCREEN_SIZE];
 static struct { const char *s; size_t cps; uint8_t kind; } plines[PEEK_MAX];
 static int peek_count, peek_built = -1;
+static size_t peek_built_len;
 
 static uint32_t utf8_next(const char **p)
 {
@@ -1021,16 +1035,17 @@ static const char *plain(uint32_t c)
 	return NULL;
 }
 
-static void build_peek(void)
+// The first len bytes of the screen (all of it, or what's above a menu).
+static void build_peek(size_t len)
 {
 	pager *p = app.pg;
 	int width = W - 2 * MARGIN - 10;
 	char *out = peek_text, *end = peek_text + sizeof peek_text - 8;
 	peek_count = 0;
-	const char *s = p->screen;
-	while (*s && peek_count < PEEK_MAX) {
-		const char *nl = strchr(s, '\n');
-		const char *stop = nl ? nl : s + strlen(s);
+	const char *s = p->screen, *limit = p->screen + len;
+	while (s < limit && *s && peek_count < PEEK_MAX) {
+		const char *nl = memchr(s, '\n', (size_t)(limit - s));
+		const char *stop = nl ? nl : limit;
 
 		// What's on this line?
 		bool text = false, boxed = false, horiz = false, vbar = false;
@@ -1099,27 +1114,15 @@ static void build_peek(void)
 	}
 	while (peek_count > 0 && plines[peek_count - 1].kind == PL_TEXT && plines[peek_count - 1].cps == 0) peek_count--;
 	peek_built = p->screen_serial;
+	peek_built_len = len;
 }
 
-static void draw_peek(void)
+// The built screen lines from app.peek_top, between the header and bottom,
+// with a scroll bar when they don't all fit.
+static void draw_screen_lines(int bottom)
 {
-	pager *p = app.pg;
-	int sel = find_item(app.peek_of);
-	pager_item *it = sel >= 0 ? &p->items[sel] : NULL;
-	const char *name = it ? item_name(it) : app.peek_of;
-	draw_header(name, NULL, it ? (it->answered ? "answered" : "waiting") : "moved on");
-
-	hint back[] = { {'L', "Back"} };
-	if (p->screen_serial == app.peek_serial) {
-		peek_built = -1;   // serials restart after a reconnect, so don't trust the old layout
-		spinner(W / 2, 100, 14);
-		draw_text(app.small, "Reading the screen…", (W - width_of(app.small, "Reading the screen…")) / 2, 128, kColorBlack);
-		draw_footer(back, 1);
-		return;
-	}
-	if (peek_built != p->screen_serial) build_peek();
-
-	int top_y = LIST_Y + 2, shown = (LIST_BOTTOM - top_y) / PITCH;
+	int top_y = LIST_Y + 2, shown = (bottom - top_y) / PITCH;
+	if (shown < 1) shown = 1;
 	int max_top = peek_count > shown ? peek_count - shown : 0;
 	if (app.peek_top < 0 || app.peek_top > max_top) app.peek_top = max_top;
 
@@ -1136,16 +1139,93 @@ static void draw_peek(void)
 	}
 
 	if (peek_count > shown) {
-		int track = LIST_BOTTOM - LIST_Y - 8, thumb = track * shown / peek_count;
+		int track = bottom - LIST_Y - 8, thumb = track * shown / peek_count;
 		if (thumb < 12) thumb = 12;
 		int ty = LIST_Y + 4 + (max_top ? (track - thumb) * app.peek_top / max_top : 0);
 		pd->graphics->fillRect(W - 4, LIST_Y + 4, 2, track, GRAY);
 		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorBlack);
 	}
+}
 
+// Once a new screen arrives: the menu on it, for an agent that's blocked.
+static void refresh_options(const pager_item *it)
+{
+	pager *p = app.pg;
+	if (p->screen_serial == app.peek_serial || app.opts_serial == p->screen_serial) return;
+	app.opts_serial = p->screen_serial;
+	if (!it || it->finished || !pager_find_options(p->screen, &app.opts)) memset(&app.opts, 0, sizeof app.opts);
+	app.pick = app.opts.cursor;
+	app.opt_top = 0;
+}
+
+static bool menu_showing(const pager_item *it)
+{
+	return it && !it->finished && !it->answered && app.opts.count >= 2 &&
+	       app.pg->screen_serial != app.peek_serial && app.opts_serial == app.pg->screen_serial;
+}
+
+#define OPT_H     22
+#define OPT_SHOWN 5
+
+// A blocked agent's menu: the question above, the options below.
+static void draw_menu(const pager_item *it)
+{
+	int n = app.opts.count, shown = n < OPT_SHOWN ? n : OPT_SHOWN;
+	if (app.opt_top > app.pick) app.opt_top = app.pick;
+	if (app.pick >= app.opt_top + shown) app.opt_top = app.pick - shown + 1;
+	int oy = LIST_BOTTOM - shown * OPT_H, right = n > shown ? W - 12 : W - 4;
+
+	draw_screen_lines(oy - 6);
+	pd->graphics->fillRect(0, oy - 4, W, 2, kColorBlack);
+	for (int i = 0; i < shown; i++) {
+		int k = app.opt_top + i, y = oy + i * OPT_H;
+		bool on = k == app.pick;
+		LCDColor c = on ? kColorWhite : kColorBlack;
+		if (on) pd->graphics->fillRoundRect(4, y + 1, right - 4, OPT_H - 2, 6, kColorBlack);
+		char num[12];
+		snprintf(num, sizeof num, "%d", k + 1);
+		draw_text(app.tiny, num, 22 - width_of(app.tiny, num), y + 4, c);
+		draw_line(on ? app.bold : app.small, app.opts.label[k], 30, y + 2, right - 30 - 8, c);
+	}
+	if (n > shown) {
+		int track = shown * OPT_H - 6, thumb = track * shown / n;
+		int ty = oy + 3 + (track - thumb) * app.opt_top / (n - shown);
+		pd->graphics->fillRect(W - 4, oy + 3, 2, track, GRAY);
+		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorBlack);
+	}
+	hint h[] = { {'A', "Choose"}, {'B', is_question(it) ? "Dismiss" : "Deny"}, {'V', "Move"}, {'L', "Back"} };
+	draw_footer(h, 4);
+}
+
+static void draw_peek(void)
+{
+	pager *p = app.pg;
+	int sel = find_item(app.peek_of);
+	pager_item *it = sel >= 0 ? &p->items[sel] : NULL;
+	const char *name = it ? item_name(it) : app.peek_of;
+	draw_header(name, NULL, !it ? "moved on" : it->answered ? "answered" : it->finished ? "finished" : "waiting");
+
+	hint back[] = { {'L', "Back"} };
+	if (p->screen_serial == app.peek_serial) {
+		peek_built = -1;   // serials restart after a reconnect, so don't trust the old layout
+		spinner(W / 2, 100, 14);
+		draw_text(app.small, "Reading the screen…", (W - width_of(app.small, "Reading the screen…")) / 2, 128, kColorBlack);
+		draw_footer(back, 1);
+		return;
+	}
+	refresh_options(it);
+	bool menu = menu_showing(it);
+	size_t len = menu ? app.opts.start : strlen(p->screen);
+	if (peek_built != p->screen_serial || peek_built_len != len) build_peek(len);
+	if (menu) { draw_menu(it); return; }
+
+	draw_screen_lines(LIST_BOTTOM);
 	if (!it || it->answered) {
 		hint h[] = { {'L', "Back"}, {'C', "Scroll"} };
 		draw_footer(h, 2);
+	} else if (it->finished) {
+		hint h[] = { {'A', "Yes"}, {'B', "No"}, {'L', "Back"}, {'C', "Scroll"} };
+		draw_footer(h, 4);
 	} else if (is_question(it)) {
 		hint h[] = { {'A', "Pick highlighted"}, {'B', "Dismiss"}, {'L', "Back"} };
 		draw_footer(h, 3);
@@ -1361,6 +1441,20 @@ static void input_setup(PDButtons pushed)
 static PDButtons test_pushed;   // test builds: buttons pressed by a script
 #endif
 
+// Shows the agent at sel and asks for its screen.
+static void open_peek(int sel)
+{
+	pager *p = app.pg;
+	snprintf(app.peek_of, sizeof app.peek_of, "%s", p->items[sel].address);
+	app.peek_serial = p->screen_serial;
+	app.peek_turn = p->items[sel].turn;
+	app.peek_top = -1;   // start at the bottom, where the question is
+	app.opts_serial = -1;
+	app.crank = 0;
+	app.peek = true;
+	pager_read_screen(p, sel);
+}
+
 static void input(void)
 {
 	PDButtons held, pushed, released;
@@ -1386,15 +1480,35 @@ static void input(void)
 
 	if (app.peek) {
 		int sel = find_item(app.peek_of);
+		pager_item *it = sel >= 0 ? &p->items[sel] : NULL;
+		if (pushed & kButtonLeft) { app.peek = false; return; }
+		// A finished agent that has replied again: read the new reply first.
+		if (it && it->finished && !it->answered && it->turn != app.peek_turn) { open_peek(sel); return; }
+		bool loaded = p->screen_serial != app.peek_serial;
+		if (loaded) refresh_options(it);
+		bool menu = menu_showing(it);
 		app.crank += crank;
 		while (app.crank > 20) { app.peek_top++; app.crank -= 20; }
 		while (app.crank < -20) { app.peek_top--; app.crank += 20; }
 		if (app.peek_top < 0) app.peek_top = 0;   // draw_peek clamps the bottom
-		if (pushed & kButtonDown) app.peek_top += 3;
-		if (pushed & kButtonUp) app.peek_top = app.peek_top > 3 ? app.peek_top - 3 : 0;
-		if (pushed & kButtonLeft) app.peek = false;
-		if (sel >= 0 && (pushed & kButtonA)) { pager_answer(p, sel, true); app.peek = false; }
-		if (sel >= 0 && (pushed & kButtonB)) { pager_answer(p, sel, false); app.peek = false; }
+		if (menu) {
+			if ((pushed & kButtonDown) && app.pick < app.opts.count - 1) app.pick++;
+			if ((pushed & kButtonUp) && app.pick > 0) app.pick--;
+		} else {
+			if (pushed & kButtonDown) app.peek_top += 3;
+			if (pushed & kButtonUp) app.peek_top = app.peek_top > 3 ? app.peek_top - 3 : 0;
+		}
+		if (!it || it->answered || !loaded) return;   // read it before answering
+		if (pushed & kButtonA) {
+			if (menu) pager_pick(p, sel, app.opts.cursor, app.pick, app.opts.label[app.pick]);
+			else if (it->finished) pager_reply(p, sel, "yes");
+			else pager_answer(p, sel, true);
+			app.peek = false;
+		} else if (pushed & kButtonB) {
+			if (it->finished) pager_reply(p, sel, "no");
+			else pager_answer(p, sel, false);
+			app.peek = false;
+		}
 		return;
 	}
 
@@ -1404,15 +1518,15 @@ static void input(void)
 	if ((pushed & kButtonDown) && sel < p->count - 1) sel++;
 	if ((pushed & kButtonUp) && sel > 0) sel--;
 	snprintf(app.selected, sizeof app.selected, "%s", p->items[sel].address);
-	if (pushed & kButtonA) pager_answer(p, sel, true);
-	if (pushed & kButtonB) pager_answer(p, sel, false);
-	if (pushed & kButtonRight) {
-		snprintf(app.peek_of, sizeof app.peek_of, "%s", p->items[sel].address);
-		app.peek_serial = p->screen_serial;
-		app.peek_top = -1;   // start at the bottom, where the question is
-		app.crank = 0;
-		app.peek = true;
-		pager_read_screen(p, sel);
+	pager_item *it = &p->items[sel];
+	if (pushed & kButtonRight) open_peek(sel);
+	else if (it->answered) return;
+	else if (pushed & kButtonA) {
+		// A menu or a reply needs reading first; a permission is approved here.
+		if (it->finished || is_question(it)) open_peek(sel);
+		else pager_answer(p, sel, true);
+	} else if ((pushed & kButtonB) && !it->finished) {
+		pager_answer(p, sel, false);
 	}
 }
 

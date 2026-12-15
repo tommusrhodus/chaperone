@@ -6,9 +6,11 @@
 //
 //   harness <config.txt> <seconds> --pager [T:action]...
 //       Runs the pager and prints the waiting list each time it changes.
-//       Actions at T seconds name a waiting terminal's address: aADDR
-//       approves it, dADDR denies it, rADDR prints its screen.
-//       Example: 3:rt1s 4:at1s 15:dt1s
+//       Actions at T seconds name a listed terminal's address: aADDR
+//       approves it, dADDR denies it, rADDR prints its screen, pNADDR picks
+//       option N from the menu on the screen last read, yADDR and nADDR
+//       reply yes or no to a finished agent.
+//       Example: 3:rt1s 4:at1s 15:dt1s 20:rt1w 22:p3t1w 30:yt1v
 //
 //   harness <config.txt> <seconds> --pair <keys file> [--password]
 //       Runs first-time setup: accepts the host key after printing its
@@ -78,8 +80,8 @@ static void print_list(void)
 	printf("--- %d waiting of %d agents\n", pg.count, pg.agents);
 	for (int i = 0; i < pg.count; i++) {
 		pager_item *it = &pg.items[i];
-		printf("  [%d] %s %s | %s | %s: %s%s\n", i, it->address, it->app, it->title, it->kind, it->msg,
-		       it->answered ? " (answered)" : "");
+		printf("  [%d] %s %s | %s | %s: %s%s%s turn %llu\n", i, it->address, it->app, it->title, it->kind, it->msg,
+		       it->finished ? " (finished)" : "", it->answered ? " (answered)" : "", (unsigned long long)it->turn);
 	}
 	fflush(stdout);
 }
@@ -178,8 +180,8 @@ int main(int argc, char **argv)
 		size_t at = 0;
 		at += (size_t)snprintf(list + at, sizeof list - at, "%d/%d", pg.count, pg.agents);
 		for (int i = 0; i < pg.count && at < sizeof list; i++)
-			at += (size_t)snprintf(list + at, sizeof list - at, "|%s%s%llu%d", pg.items[i].address, pg.items[i].msg,
-			                       (unsigned long long)pg.items[i].status_ms, pg.items[i].answered);
+			at += (size_t)snprintf(list + at, sizeof list - at, "|%s%s%llu%d%d", pg.items[i].address, pg.items[i].msg,
+			                       (unsigned long long)pg.items[i].status_ms, pg.items[i].answered, pg.items[i].finished);
 		if (pg.have_list && strcmp(list, last_list) != 0) {
 			strcpy(last_list, list);
 			printf("[%.1fs] ", now() - start);
@@ -198,13 +200,27 @@ int main(int argc, char **argv)
 			if (colon) {
 				// Actions name a terminal address, never a list position, so a
 				// test can't answer a real agent that happens to be first.
-				int idx = -1;
+				int idx = -1, option = 0;
+				const char *addr = colon + 2;
+				if (colon[1] == 'p' && addr[0] >= '1' && addr[0] <= '9') option = *addr++ - '0';
 				for (int i = 0; i < pg.count; i++)
-					if (strcmp(pg.items[i].address, colon + 2) == 0) idx = i;
+					if (strcmp(pg.items[i].address, addr) == 0) idx = i;
 				printf("[%.1fs] action %s%s\n", now() - start, colon + 1, idx < 0 ? " (not waiting)" : "");
 				if (idx >= 0 && colon[1] == 'a') pager_answer(&pg, idx, true);
 				else if (idx >= 0 && colon[1] == 'd') pager_answer(&pg, idx, false);
 				else if (idx >= 0 && colon[1] == 'r') pager_read_screen(&pg, idx);
+				else if (idx >= 0 && colon[1] == 'y') pager_reply(&pg, idx, "yes");
+				else if (idx >= 0 && colon[1] == 'n') pager_reply(&pg, idx, "no");
+				else if (idx >= 0 && colon[1] == 'p') {
+					pager_options o;
+					if (!pager_find_options(pg.screen, &o)) printf("  no menu on the screen last read\n");
+					else if (option > o.count) printf("  only %d options\n", o.count);
+					else {
+						printf("  menu: %d options, cursor on %d; picking %d (%s)\n", o.count, o.cursor + 1, option,
+						       o.label[option - 1]);
+						pager_pick(&pg, idx, o.cursor, option - 1, o.label[option - 1]);
+					}
+				}
 			}
 			done_actions++;
 		}

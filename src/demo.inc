@@ -42,6 +42,45 @@ static const char demo_screen[] =
 	"│   3. No, and tell Claude what to do differently (esc)    │\n"
 	"╰──────────────────────────────────────────────────────────╯\n";
 
+static const char demo_question_screen[] =
+	"⏺ The client retries failed charges, but the delay is hard-coded.\n"
+	"\n"
+	"────────────────────────────────────────────────────────────\n"
+	" ☐ Retries\n"
+	"\n"
+	"Which retry strategy should the payment client use?\n"
+	"\n"
+	"❯ 1. Exponential backoff with jitter (Recommended)\n"
+	"     Spreads retries out so a busy server can recover.\n"
+	"  2. A fixed 5 second interval\n"
+	"     Simple and predictable.\n"
+	"  3. No retries: fail fast and let the caller decide\n"
+	"  4. Type something.\n"
+	"────────────────────────────────────────────────────────────\n"
+	"  5. Chat about this\n"
+	"\n"
+	"Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+
+static const char demo_finished_screen[] =
+	"❯ Add a dark mode toggle to the settings page.\n"
+	"\n"
+	"⏺ I'll add the toggle beside the other display settings.\n"
+	"\n"
+	"⏺ Write(src/settings/ThemeToggle.tsx)\n"
+	"  ⎿  Wrote 48 lines to src/settings/ThemeToggle.tsx\n"
+	"\n"
+	"⏺ Bash(npm test -- settings)\n"
+	"  ⎿  42 passed\n"
+	"\n"
+	"⏺ The toggle is in and saves the choice to the theme store. The settings tests pass.\n"
+	"\n"
+	"  Want me to commit this and open a pull request?\n"
+	"\n"
+	"────────────────────────────────────────────────────────────\n"
+	"❯ \n"
+	"────────────────────────────────────────────────────────────\n"
+	"  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+
 static void demo_reset(void)
 {
 	app.phase = SETUP;
@@ -52,6 +91,7 @@ static void demo_reset(void)
 	app.host[0] = app.user[0] = app.password[0] = app.draft[0] = 0;
 	app.message[0] = 0;
 	app.peek = false;
+	app.opts_serial = -1;
 	app.top = 0;
 	app.selected[0] = 0;
 	app.pager_started = false;
@@ -104,6 +144,9 @@ static void demo_many(void)
 	          "Write file: src/settings/ThemeToggle.tsx", false);
 	demo_item("t6", "bump-deps", "permission",
 	          "Bash command: npm install --save-dev typescript@latest eslint@latest prettier@latest vitest@latest", false);
+	demo_item("t7", "add-dark-mode-toggle", "", "", false);
+	app.pg->items[app.pg->count - 1].finished = true;
+	app.pg->items[app.pg->count - 1].turn = 3;
 }
 
 static void demo_note(const char *text)
@@ -112,16 +155,19 @@ static void demo_note(const char *text)
 	app.pg->note_serial++;
 }
 
-static void demo_peek(int top, bool gone)
+static void demo_peek_of(const char *of, const char *screen, int top)
 {
 	demo_many();
 	app.peek = true;
-	snprintf(app.peek_of, sizeof app.peek_of, "%s", gone ? "t9" : "t1s");
-	snprintf(app.pg->screen, sizeof app.pg->screen, "%s", demo_screen);
+	snprintf(app.peek_of, sizeof app.peek_of, "%s", of);
+	snprintf(app.pg->screen, sizeof app.pg->screen, "%s", screen);
 	app.pg->screen_serial = 2;
 	app.peek_serial = 1;
+	app.peek_turn = 3;
 	app.peek_top = top;
 }
+
+static void demo_peek(int top, bool gone) { demo_peek_of(gone ? "t9" : "t1s", demo_screen, top); }
 
 // ---- launcher art, drawn with the app's own pieces
 
@@ -279,7 +325,24 @@ static void s_toast_bad(void) { demo_many(); demo_note("Not sent: no terminal t1
 static void s_peek_loading(void) { demo_peek(-1, false); app.pg->screen_serial = app.peek_serial; }
 static void s_peek_bottom(void) { demo_peek(-1, false); }
 static void s_peek_top(void) { demo_peek(0, false); }
-static void s_peek_question(void) { demo_peek(-1, false); snprintf(app.peek_of, sizeof app.peek_of, "t2"); }
+static void s_peek_question(void) { demo_peek_of("t2", demo_question_screen, -1); }
+static void s_peek_question_moved(void)
+{
+	demo_peek_of("t2", demo_question_screen, -1);
+	pager_find_options(app.pg->screen, &app.opts);
+	app.opts_serial = app.pg->screen_serial;
+	app.pick = 2;
+}
+static void s_finished(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t7"); }
+static void s_peek_finished(void) { demo_peek_of("t7", demo_finished_screen, -1); }
+static void s_peek_finished_top(void) { demo_peek_of("t7", demo_finished_screen, 0); }
+static void s_toast_yes(void)
+{
+	demo_many();
+	snprintf(app.selected, sizeof app.selected, "t7");
+	app.pg->items[6].answered = true;
+	demo_note("Saying yes: add-dark-mode-toggle");
+}
 static void s_peek_gone(void) { demo_peek(-1, true); }
 static void s_card(void) { }
 static void s_icon(void) { }
@@ -311,13 +374,18 @@ static const struct { const char *name; void (*set)(void); } demo_steps[] = {
 	{ "list-answered", s_answered },
 	{ "list-auth", s_auth },
 	{ "list-scrolled", s_scrolled },
+	{ "list-finished", s_finished },
 	{ "toast-approve", s_toast },
 	{ "toast-deny", s_toast_deny },
 	{ "toast-not-sent", s_toast_bad },
+	{ "toast-yes", s_toast_yes },
 	{ "peek-loading", s_peek_loading },
 	{ "peek-bottom", s_peek_bottom },
 	{ "peek-top", s_peek_top },
 	{ "peek-question", s_peek_question },
+	{ "peek-question-moved", s_peek_question_moved },
+	{ "peek-finished", s_peek_finished },
+	{ "peek-finished-top", s_peek_finished_top },
 	{ "peek-moved-on", s_peek_gone },
 	{ "launcher-card", s_card },
 	{ "launcher-icon", s_icon },
