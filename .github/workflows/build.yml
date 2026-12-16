@@ -1,0 +1,80 @@
+# Tests and builds Chaperone for the Playdate. A tag like v0.2 also publishes
+# the build as a GitHub release; the tag must match version= in Source/pdxinfo.
+name: Build
+
+on:
+  push:
+    branches: [trunk]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SDK_VERSION: 3.1.2
+      SDK_SHA256: 7e3d912611e82f79007afd2a3a9e68a19c8bfc7025b5f761805f21368470d793
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the app's version
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version=//p' Source/pdxinfo)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Source/pdxinfo says version=$version"
+            exit 1
+          fi
+
+      - name: Install the compiler
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+
+      # Its licence doesn't allow passing it on, so it comes from Panic each time.
+      - name: Install the Playdate SDK
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/sdk.tar.gz" "https://download.panic.com/playdate_sdk/Linux/PlaydateSDK-$SDK_VERSION.tar.gz"
+          echo "$SDK_SHA256  $RUNNER_TEMP/sdk.tar.gz" | sha256sum --check
+          tar xzf "$RUNNER_TEMP/sdk.tar.gz" -C "$RUNNER_TEMP"
+          echo "PLAYDATE_SDK_PATH=$RUNNER_TEMP/PlaydateSDK-$SDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: make test
+
+      - name: Build for the Playdate
+        run: |
+          make device
+          test -s Chaperone.pdx/pdex.bin
+          zip -qr Chaperone.pdx.zip Chaperone.pdx
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Chaperone
+          path: |
+            Chaperone.pdx.zip
+            build/pdex.elf
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Chaperone
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Chaperone.pdx.zip --repo "$GITHUB_REPOSITORY" --title "Chaperone ${GITHUB_REF_NAME#v}" --generate-notes

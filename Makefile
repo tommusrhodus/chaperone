@@ -45,7 +45,13 @@ Source/fonts/%: fonts/%
 	@mkdir -p Source/fonts
 	cp "$<" "$@"
 
-all device simulator pdx: $(FONTS) $(MONO)
+# The licences that ask to go with the app, beside the font's.
+LICENCES = Source/licences.txt
+
+$(LICENCES): LICENSE vendor/jsmn/LICENSE
+	(echo "Chaperone"; echo; cat LICENSE; echo; echo "jsmn"; echo; cat vendor/jsmn/LICENSE) > $@
+
+all device simulator pdx: $(FONTS) $(MONO) $(LICENCES)
 
 # common.mk doesn't give the Simulator's build EXTRA_DEFS, or rebuild it when
 # a header changes, or rebuild anything when EXTRA_DEFS changes. Without the
@@ -66,11 +72,13 @@ HOSTCC = cc -std=gnu11 -g -Wall -Wextra -Isrc -Ivendor/monocypher -Ivendor/jsmn
 T = build-mac
 HEADERS = $(wildcard src/*.h tests/*.h)
 
+# Each test launches the app afresh, leaking the last one's memory, so leaks
+# aren't checked (they would be on Linux).
 test: $(T)/sha256_test $(T)/menu_test $(T)/randomart_test $(T)/app_test
 	$(T)/sha256_test
 	$(T)/menu_test
 	$(T)/randomart_test
-	$(T)/app_test
+	ASAN_OPTIONS=detect_leaks=0 $(T)/app_test
 
 $(T)/sha256_test: tests/sha256_test.c src/sha256.c $(HEADERS)
 	@mkdir -p $(T)

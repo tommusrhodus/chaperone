@@ -111,6 +111,7 @@ How the pieces fit:
 
 ## Development
 
+- GitHub Actions (`.github/workflows/build.yml`) runs the tests and builds the app on each push to `trunk` and each pull request. The build is attached to the run, with the `pdex.elf` that crash addresses are looked up in. To publish a release, set `version=` in `Source/pdxinfo` and push a matching tag, such as `v0.2`.
 - `make test` runs the tests, on the Mac. `tests/app_test.c` runs the whole app on a pretend Playdate, with the test pressing the buttons and playing the Mac. The others check how option lists and the input box are read off an agent's screen, the fingerprint's picture, and SHA-256.
 - `make harness` builds `build-mac/harness`, which runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. Usage is at the top of `tools/harness.c`.
 - `make demo` builds `build/Demo.pdx`, a Simulator version that steps through every screen with made-up data and saves each one to its data folder.

@@ -1,6 +1,6 @@
 name=Chaperone
-author=Local build
-description=Answer your herdr agents: approve, deny, pick an option, or reply yes or no.
+author=TommusRhodus
+description=Answer your herdr agents: approve, deny, pick an option, reply or dismiss.
 bundleID=io.github.tommusrhodus.chaperone
 version=0.1
 buildNumber=1

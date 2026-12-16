@@ -4,3 +4,4 @@ Source/pdex.*
 *.dSYM/
 build-mac/
 Source/fonts/
+Source/licences.txt
