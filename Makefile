@@ -15,8 +15,8 @@ VPATH += src:vendor/monocypher
 
 CRYPTO = vendor/monocypher/monocypher.c vendor/monocypher/monocypher-ed25519.c
 # The parts that don't use the Playdate, shared with tools/harness.c
-CORE = src/ssh.c src/sha256.c src/rng.c src/config.c src/hex.c src/b64.c src/pager.c src/menu.c src/pair.c $(CRYPTO)
-APP = src/main.c src/device.c src/link.c src/input.c src/draw.c src/screens.c src/peek.c src/demo.c
+CORE = src/ssh.c src/sha256.c src/rng.c src/config.c src/hex.c src/b64.c src/pager.c src/menu.c src/pair.c src/randomart.c $(CRYPTO)
+APP = src/main.c src/device.c src/link.c src/input.c src/draw.c src/setup.c src/screens.c src/peek.c src/demo.c
 SRC = $(APP) src/stubs.c $(CORE)
 
 UINCDIR = src vendor/monocypher vendor/jsmn
@@ -49,12 +49,12 @@ all device simulator pdx: $(FONTS) $(MONO)
 
 # common.mk doesn't give the Simulator's build EXTRA_DEFS, or rebuild it when
 # a header changes, or rebuild anything when EXTRA_DEFS changes. Without the
-# last, a release could keep a debug build's objects.
+# last, a release could keep a debug build's objects. What was built is
+# deleted, since make compares times only to the second.
 SIMCOMPILER += $(EXTRA_DEFS)
 FLAGS = $(OBJDIR)/extra-defs
-$(shell mkdir -p $(OBJDIR); echo '$(EXTRA_DEFS)' | cmp -s - $(FLAGS) || echo '$(EXTRA_DEFS)' > $(FLAGS))
-$(OBJS): $(FLAGS)
-$(OBJDIR)/pdex.$(DYLIB_EXT): $(FLAGS) $(wildcard src/*.h)
+$(shell mkdir -p $(OBJDIR); echo '$(EXTRA_DEFS)' | cmp -s - $(FLAGS) || { rm -rf $(OBJDIR)/src $(OBJDIR)/vendor $(OBJDIR)/pdex.*; echo '$(EXTRA_DEFS)' > $(FLAGS); })
+$(OBJDIR)/pdex.$(DYLIB_EXT): $(wildcard src/*.h)
 
 # A Simulator build that steps through every screen with made-up data.
 demo:
@@ -66,9 +66,10 @@ HOSTCC = cc -std=gnu11 -g -Wall -Wextra -Isrc -Ivendor/monocypher -Ivendor/jsmn
 T = build-mac
 HEADERS = $(wildcard src/*.h tests/*.h)
 
-test: $(T)/sha256_test $(T)/menu_test $(T)/app_test
+test: $(T)/sha256_test $(T)/menu_test $(T)/randomart_test $(T)/app_test
 	$(T)/sha256_test
 	$(T)/menu_test
+	$(T)/randomart_test
 	$(T)/app_test
 
 $(T)/sha256_test: tests/sha256_test.c src/sha256.c $(HEADERS)
@@ -76,6 +77,10 @@ $(T)/sha256_test: tests/sha256_test.c src/sha256.c $(HEADERS)
 	$(HOSTCC) $(filter %.c,$^) -o $@
 
 $(T)/menu_test: tests/menu_test.c src/menu.c $(HEADERS)
+	@mkdir -p $(T)
+	$(HOSTCC) $(filter %.c,$^) -o $@
+
+$(T)/randomart_test: tests/randomart_test.c src/randomart.c $(HEADERS)
 	@mkdir -p $(T)
 	$(HOSTCC) $(filter %.c,$^) -o $@
 

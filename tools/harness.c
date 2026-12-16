@@ -12,6 +12,7 @@
 //       reply yes or no to a finished agent, sADDR sends the suggested reply
 //       in the input box on the screen last read.
 //       Example: 3:rt1s 4:at1s 15:dt1s 20:rt1w 22:p3t1w 30:yt1v 35:st1v
+//       An answer is sent 2 seconds after its action, or at the next one.
 //       Events come on a second channel, as on the Playdate; with
 //       HARNESS_POLL set it polls the list instead. Each list request and
 //       each line on the watch channel is counted and printed at the end.

@@ -40,41 +40,50 @@ diskutil eject /Volumes/PLAYDATE
 
 ## First-time setup
 
-1. Open Chaperone and enter the Mac's IP address, your Mac user name and your Mac password, using the Playdate's keyboard.
-2. Chaperone shows the Mac's host key fingerprint. Check it against the Mac's own:
+1. Open Chaperone. Dial the Mac's IP address with the crank or the D-pad (Ⓑ opens the keyboard, for a host name), then type your Mac user name and password.
+2. Chaperone shows the Mac's host key fingerprint, as the picture OpenSSH draws of it and the code's first and last characters. Check them against the Mac's own:
 
    ```sh
-   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ssh-keygen -lvf /etc/ssh/ssh_host_ed25519_key.pub
    ```
 
    Press Ⓐ only if they match.
 3. Chaperone logs in with your password once. It adds its own key to `~/.ssh/authorized_keys`, saves the connection, and forgets the password.
 
-From then on it logs in with that key. To pair again, choose "set up again" from the Playdate's menu.
+From then on it logs in with that key. To pair again, or with another Mac, choose "change mac" from the Playdate's menu.
 
 ## Using it
 
-**The list.** Waiting agents come first, then finished ones, newest first. Up and down move between them.
+The buttons mean the same on every screen. Ⓐ is yes, Ⓑ is no or undo, ▶ opens, ◀ goes back, up and down move, and the crank scrolls.
+
+**The list.** Agents waiting for an answer come first, longest wait first. Then those that need you to sign in at the Mac, finished ones, and the ones you've answered. The black label at the top counts only the first kind.
 
 | Agent | Ⓐ | Ⓑ | ▶ |
 | --- | --- | --- | --- |
-| Asking permission, or to sign in | Approve | Deny | Read its screen |
-| Asking a question | See the options | Dismiss | Read its screen |
-| Finished a turn | Read and reply | Nothing | Read its screen |
+| Asking permission | Approve, or Review | Deny | Open its screen |
+| Asking a question | See the options | Dismiss | Open its screen |
+| Finished a turn | Reply | Nothing | Open its screen |
+| Needs a sign-in, or answered | Nothing | Nothing | Open its screen |
 
-**Options.** The question shows at the top and its options below. Up and down move, Ⓐ chooses, Ⓑ dismisses or denies, and ◀ goes back. The crank scrolls the question.
+Ⓐ says Review, and opens the agent's screen, when the request doesn't fit on its row, was cut short, or isn't a plain "use this tool" request. So nothing is approved from the list unless all of it was there to read.
 
-**A finished agent.** Its last reply shows, starting at the end. Ⓐ replies "yes", Ⓑ replies "no", ◀ goes back, and the crank scrolls. If its input box holds a suggested reply, the suggestion shows as a highlighted line under the reply, and ▶ sends it: Chaperone presses Right, then Enter, as you would at the Mac. A draft typed at the Mac looks the same to Chaperone, so ▶ sends that instead.
+**Undo.** An answer is sent 2 seconds after you give it. Until then Ⓑ takes it back. Answering another agent, opening a screen or opening the Playdate's menu sends it at once. If the agent moves on before it's sent, or the Playdate is locked, it isn't sent, and Chaperone says so.
+
+**An agent's screen.** Its text is at the top, starting at the end, and the options on its menu are below. Up and down move between them, Ⓐ chooses, and Ⓑ denies or dismisses. With no options, up and down scroll.
+
+**A finished agent.** The options are replies: yes, no, the reply in its input box if there is one, and "Type something", which opens the keyboard. Ⓐ sends the one you picked, and Ⓑ says no. Claude Code puts a suggested reply in the input box, and Chaperone sends it as you would at the Mac: Right, then Enter. A draft typed at the Mac looks the same, so it's offered too.
 
 An agent's own text is set in Chaperone Mono, a monospaced font, and its screen shows white on black. Characters the font lacks become plain ones (`❯` becomes `>`), or fall back to Roobert.
 
 An agent leaves the list when it starts working again, or once herdr marks its turn as read.
 
-If the list or a screen changes just as you press Ⓐ, Ⓑ or ▶, Chaperone ignores that press, so you can't answer something you haven't seen.
+For a moment after the list or a screen changes by itself, Chaperone ignores Ⓐ, Ⓑ and ▶, so you can't answer something you haven't seen.
 
-**Offline.** If the connection drops, Chaperone tries again after 5 seconds, then 10, 20 and every 30. Ⓐ tries now. Locking the Playdate closes the connection, and unlocking opens it again.
+**Offline.** While it connects, Chaperone shows each step. If one fails, it says why and tries again after 5 seconds, then 10, 20 and every 30. Ⓐ tries now, and Ⓑ goes to setup. Locking the Playdate closes the connection, and unlocking opens it again.
 
-**Saving power.** Chaperone redraws the screen only when something on it changes. After 10 seconds with nothing pressed it also checks for presses and messages only once a second, so the press that wakes it can take up to a second to register. The accelerometer is on only while Chaperone collects random numbers: at launch and during setup.
+**The Playdate's menu.** "change mac" opens setup. "sounds" plays two notes when an agent starts waiting for an answer. "stay awake" stops the Playdate locking by itself while Chaperone is connected. Both start switched on.
+
+**Saving power.** Switch "stay awake" off to let the Playdate lock after 3 minutes, as usual. Chaperone redraws the screen only when something on it changes. After 10 seconds with nothing pressed it also checks for presses and messages only once a second, so the press that wakes it can take up to a second to register. The accelerometer is on only while Chaperone collects random numbers: at launch and during setup.
 
 ## Security
 
@@ -96,11 +105,11 @@ How the pieces fit:
 
 - **SSH.** Chaperone has its own SSH client, built on [Monocypher](https://monocypher.org). It supports curve25519-sha256 key exchange with strict key exchange, ssh-ed25519 host keys and chacha20-poly1305. It accepts the host key on first use, after you've checked the fingerprint, and refuses any other host key after that.
 - **Random numbers.** The Playdate has no secure random source. At launch and during setup, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool, every frame. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
-- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (yes or no).
+- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (replies).
 
 ## Development
 
-- `make test` runs the tests, on the Mac. `tests/app_test.c` runs the whole app on a pretend Playdate, with the test pressing the buttons and playing the Mac. The others check how option lists and the input box are read off an agent's screen, and SHA-256.
+- `make test` runs the tests, on the Mac. `tests/app_test.c` runs the whole app on a pretend Playdate, with the test pressing the buttons and playing the Mac. The others check how option lists and the input box are read off an agent's screen, the fingerprint's picture, and SHA-256.
 - `make harness` builds `build-mac/harness`, which runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. Usage is at the top of `tools/harness.c`.
 - `make demo` builds `build/Demo.pdx`, a Simulator version that steps through every screen with made-up data and saves each one to its data folder.
 - To keep a log on the device, build with `make EXTRA_DEFS=-DLOG_FILE`. Chaperone then appends to `log.txt` in its data folder. Once a minute it logs how many frames it ran and drew, how long they took, and the battery level.

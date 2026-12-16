@@ -13,7 +13,7 @@ static void missing(const char *what) { fprintf(stderr, "fake Playdate: %s\n", w
 static void *sys_realloc(void *p, size_t n) { if (n) return realloc(p, n); free(p); return NULL; }
 static void sys_log(const char *fmt, ...) { (void)fmt; }
 static unsigned sys_ms(void) { return fake.ms; }
-static unsigned sys_epoch(unsigned *ms) { if (ms) *ms = fake.ms % 1000; return 1000000 + fake.ms / 1000; }
+static unsigned sys_epoch(unsigned *ms) { if (ms) *ms = fake.ms % 1000; return FAKE_EPOCH + fake.ms / 1000; }
 static float sys_elapsed(void) { return (float)fake.ms / 1000; }
 static float sys_battery(void) { return 4.0f; }
 static float sys_crank_angle(void) { return 0; }
@@ -25,7 +25,39 @@ static void sys_buttons(PDButtons *held, PDButtons *pushed, PDButtons *released)
 	*held = *pushed = fake.pushed;
 	*released = 0;
 }
-static PDMenuItem *sys_menu(const char *t, PDMenuItemCallbackFunction *f, void *ud) { (void)t; (void)f; (void)ud; return (PDMenuItem *)&fake; }
+static PDMenuItem *sys_check(const char *t, int value, PDMenuItemCallbackFunction *f, void *ud)
+{
+	int i = fake.menu_items++;
+	if (i == 3) missing("a game can add only three menu items");
+	snprintf(fake.menu[i].title, sizeof fake.menu[i].title, "%s", t);
+	fake.menu[i].value = value;
+	fake.menu[i].call = f;
+	fake.menu[i].ud = ud;
+	return (PDMenuItem *)&fake.menu[i];
+}
+static PDMenuItem *sys_menu(const char *t, PDMenuItemCallbackFunction *f, void *ud) { return sys_check(t, 0, f, ud); }
+static int sys_menu_value(PDMenuItem *m) { for (int i = 0; i < 3; i++) if ((void *)m == (void *)&fake.menu[i]) return fake.menu[i].value; missing("menu item"); return 0; }
+void fake_menu(const char *title)
+{
+	for (int i = 0; i < fake.menu_items; i++) {
+		if (strcmp(fake.menu[i].title, title)) continue;
+		fake.menu[i].value = !fake.menu[i].value;
+		fake.menu[i].call(fake.menu[i].ud);
+		return;
+	}
+	missing(title);
+}
+static void sys_autolock(int off) { fake.stays_awake = off; }
+static int sys_docked(void) { return fake.docked; }
+static void sys_menu_image(LCDBitmap *b, int x) { if (!b || x) missing("menu image"); }
+
+// ---- sound
+
+static PDSynth *snd_new(void) { return (PDSynth *)&fake; }
+static void snd_wave(PDSynth *s, SoundWaveform w) { (void)s; (void)w; }
+static void snd_release(PDSynth *s, float t) { (void)s; (void)t; }
+static void snd_play(PDSynth *s, float f, float v, float l, uint32_t when) { (void)s; (void)f; (void)v; (void)l; (void)when; fake.notes++; }
+static uint32_t snd_time(void) { return fake.ms * 44; }
 
 // ---- display and graphics
 
@@ -60,7 +92,11 @@ static LCDFont *g_load(const char *path, const char **err) { (void)err; return (
 static LCDFontPage *g_page(LCDFont *f, uint32_t c) { (void)f; return c < 0x250 ? (LCDFontPage *)&fake : NULL; }
 static LCDFontGlyph *g_glyph(LCDFontPage *p, uint32_t c, LCDBitmap **b, int *a) { (void)c; (void)b; (void)a; return (LCDFontGlyph *)p; }
 static uint8_t g_height(LCDFont *f) { (void)f; return 18; }
-static LCDBitmap *g_bitmap(int w, int h, LCDColor c) { (void)w; (void)h; (void)c; return NULL; }
+static LCDBitmap *g_bitmap(int w, int h, LCDColor c) { (void)w; (void)h; (void)c; return (LCDBitmap *)&fake; }
+static void g_clear_bitmap(LCDBitmap *b, LCDColor c) { (void)b; (void)c; }
+static void g_push(LCDBitmap *b) { (void)b; }
+static void g_pop(void) { }
+static void g_scaled(LCDBitmap *b, int x, int y, float sx, float sy) { (void)b; (void)x; (void)y; (void)sx; (void)sy; fake.gfx_calls++; }
 
 // ---- files
 
@@ -169,6 +205,8 @@ PlaydateAPI *fake_start(void)
 	static struct playdate_display display;
 	static struct playdate_tcp tcp;
 	static struct playdate_network network;
+	static struct playdate_sound_synth synth;
+	static struct playdate_sound sound;
 	static PlaydateAPI api;
 
 	memset(&fake, 0, sizeof fake);
@@ -186,6 +224,18 @@ PlaydateAPI *fake_start(void)
 	sys.setPeripheralsEnabled = sys_peripherals;
 	sys.getButtonState = sys_buttons;
 	sys.addMenuItem = sys_menu;
+	sys.addCheckmarkMenuItem = sys_check;
+	sys.getMenuItemValue = sys_menu_value;
+	sys.setAutoLockDisabled = sys_autolock;
+	sys.isCrankDocked = sys_docked;
+	sys.setMenuImage = sys_menu_image;
+
+	synth.newSynth = snd_new;
+	synth.setWaveform = snd_wave;
+	synth.setReleaseTime = snd_release;
+	synth.playNote = snd_play;
+	sound.synth = &synth;
+	sound.getCurrentTime = snd_time;
 
 	display.setRefreshRate = dsp_rate;
 
@@ -208,6 +258,10 @@ PlaydateAPI *fake_start(void)
 	gfx.getPageGlyph = g_glyph;
 	gfx.getFontHeight = g_height;
 	gfx.newBitmap = g_bitmap;
+	gfx.clearBitmap = g_clear_bitmap;
+	gfx.pushContext = g_push;
+	gfx.popContext = g_pop;
+	gfx.drawScaledBitmap = g_scaled;
 
 	file.open = f_open;
 	file.read = f_read;
@@ -234,5 +288,6 @@ PlaydateAPI *fake_start(void)
 	api.graphics = &gfx;
 	api.display = &display;
 	api.network = &network;
+	api.sound = &sound;
 	return &api;
 }

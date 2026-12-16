@@ -16,6 +16,7 @@
 
 static uint8_t read_buf[8192];
 
+// Something trying again won't fix.
 static void broken(const char *why)
 {
 	snprintf(app.message, sizeof app.message, "%s", why);
@@ -29,7 +30,7 @@ static bool start_rng(void)
 {
 	uint8_t seed[32], noise[32], next[32];
 	if (read_file("rng.seed", seed, 32) != 32) {
-		broken("rng.seed is missing. Choose \"set up again\" from the menu.");
+		broken("rng.seed is missing. Choose \"change mac\" from the menu.");
 		return false;
 	}
 	pool_digest(noise);
@@ -47,13 +48,13 @@ static bool start_rng(void)
 static const char *net_error(PDNetErr e)
 {
 	switch (e) {
-	case NET_NO_DEVICE: return "no Wi-Fi device";
-	case NET_NOT_CONNECTED_TO_AP: return "not on Wi-Fi";
-	case NET_CONNECTION_CLOSED: return "connection closed";
-	case NET_READ_TIMEOUT: case NET_WRITE_TIMEOUT: return "timed out";
+	case NET_NO_DEVICE: return "There's no Wi-Fi.";
+	case NET_NOT_CONNECTED_TO_AP: return "This Playdate isn't on Wi-Fi.";
+	case NET_CONNECTION_CLOSED: return "It closed the connection. Is Remote Login on?";
+	case NET_READ_TIMEOUT: case NET_WRITE_TIMEOUT: return "Timed out. Is the Mac awake?";
 	default: {
-		static char text[32];   // the number, since the SDK's header and docs disagree on some
-		snprintf(text, sizeof text, "network error %d", (int)e);
+		static char text[48];   // the number, since the SDK's header and docs disagree on some
+		snprintf(text, sizeof text, "Network error %d. Is the Mac awake?", (int)e);
 		return text;
 	}
 	}
@@ -79,25 +80,33 @@ static void end_pairing(void)
 }
 
 // why may be in memory that closing erases (ssh->error, pr.error), so these
-// two copy it first.
-void link_cancel_pairing(const char *why)
+// two copy it first. The password stays in the form until it has been sent.
+void link_cancel_pairing(const char *title, const char *why)
 {
+	snprintf(app.form.error_title, sizeof app.form.error_title, "%s", title ? title : "");
 	snprintf(app.form.error, sizeof app.form.error, "%s", why ? why : "");
-	if (why) say("setup: %s", why);
+	if (why) say("setup: %s: %s", title, why);
 	link_close();
 	end_pairing();
-	crypto_wipe(app.form.password, sizeof app.form.password);
-	app.form.field = F_PASSWORD;
+	app.form.field = app.form.password[0] ? F_CONNECT : F_PASSWORD;
 	set_phase(SETUP);
 }
 
-// Ends a connection that can't go on, or never started.
-static void disconnect(const char *why)
+// Ends a connection that can't go on, or never started. Says which step of
+// the checklist failed, and tries again later. During setup, trying again
+// helps only until the Mac is found; after that it's back to the form.
+static void disconnect(int step, const char *why)
 {
-	if (app.link.pairing) { link_cancel_pairing(why); return; }
-	snprintf(app.message, sizeof app.message, "%s", why);
-	say("disconnected: %s", why);
+	static const char *titles[] = { "Network access is off", NULL, "Couldn't sign in", "Can't find Herdr" };
+	if (app.link.pairing && step >= STEP_SIGN_IN) { link_cancel_pairing(titles[step], why); return; }
+	bool was_on = app.link.pager_started && app.pg->have_list;
+	if (step == STEP_FIND) snprintf(app.headline, sizeof app.headline, "%s %s", was_on ? "Lost" : "Can't find", app.cfg.host);
+	else snprintf(app.headline, sizeof app.headline, "%s", titles[step]);
+	// An answer that was still waiting to be sent goes with the connection.
+	snprintf(app.message, sizeof app.message, "%s%s", why, app.pg->held.on ? " Your last answer wasn't sent." : "");
+	say("disconnected: %s: %s", app.headline, why);
 	link_close();
+	app.link.failed = step;
 	uint32_t wait = app.link.next_wait ? app.link.next_wait : RETRY_MS;
 	app.link.retry_wait = wait;
 	app.link.retry_at = now() + wait;
@@ -105,10 +114,12 @@ static void disconnect(const char *why)
 	set_phase(DOWN);
 }
 
-// Ends a connection that isn't allowed: trying again won't help.
-static void refuse(const char *why)
+// Ends a connection that isn't allowed. Only Ⓐ tries again, once the setting
+// is changed.
+static void refuse(void)
 {
-	if (app.link.pairing) link_cancel_pairing(why); else broken(why);
+	disconnect(STEP_NETWORK, "Allow Chaperone in Settings > Permissions.");
+	app.link.retry_wait = 0;
 }
 
 void link_start(void)
@@ -122,6 +133,7 @@ void link_retry_now(void)
 	if (app.phase != DOWN) return;
 	app.link.next_wait = 0;
 	app.link.retry_at = now();
+	app.link.retry_wait = RETRY_MS;
 }
 
 static void on_wifi(PDNetErr err)
@@ -158,14 +170,13 @@ static void open_connection(void)
 	say("newConnection %s:%d", app.cfg.host, app.cfg.port);
 	app.link.conn = pd->network->tcp->newConnection(app.cfg.host, app.cfg.port, false);
 	say("newConnection -> %s", app.link.conn ? "ok" : "NULL");
-	if (!app.link.conn) { disconnect("Couldn't make a connection."); return; }
+	if (!app.link.conn) { disconnect(STEP_FIND, "Couldn't make a connection."); return; }
 	pd->network->tcp->setConnectTimeout(app.link.conn, CONNECT_TIMEOUT_MS);
 	pd->network->tcp->setConnectionClosedCallback(app.link.conn, on_closed);
 	say("open");
 	PDNetErr e = pd->network->tcp->open(app.link.conn, on_open, &app);
 	say("open -> %d", (int)e);
-	if (e != NET_OK) { disconnect(net_error(e)); return; }
-	snprintf(app.message, sizeof app.message, "Connecting to %s…", app.cfg.host);
+	if (e != NET_OK) { disconnect(STEP_FIND, net_error(e)); return; }
 	set_phase(OPENING);
 }
 
@@ -181,11 +192,10 @@ static void connect(void)
 	if (r == kAccessAllow) {
 		open_connection();
 	} else if (r == kAccessDeny) {
-		refuse("Network access is turned off for this app. Allow it in Settings > Permissions.");
+		refuse();
 	} else {
 		say("asking for network permission");
 		app.link.access_answered = false;
-		snprintf(app.message, sizeof app.message, "%s", "Waiting for network permission…");
 		set_phase(ASKING);
 	}
 }
@@ -227,7 +237,6 @@ static void start_ssh(void)
 	say("ssh_start");
 	ssh_start(app.ssh, &sc);
 	pager_init(app.pg, ssh_out, NULL);
-	snprintf(app.message, sizeof app.message, "Talking to %s…", app.cfg.host);
 	set_phase(RUNNING);
 	app.link.last_rx = app.link.last_tx = now();
 	say("connected, starting SSH");
@@ -246,13 +255,14 @@ static void finish_pairing(void)
 	             write_file("config.txt", text, n) && config_parse(&app.cfg, text, (size_t)n) == NULL;
 	crypto_wipe(text, sizeof text);
 	crypto_wipe(&c, sizeof c);
-	if (!saved) { link_cancel_pairing("The key is on the Mac, but saving it here failed. Try again."); return; }
+	if (!saved) { link_cancel_pairing("Not saved", "The key is on the Mac, but saving it here failed. Try again."); return; }
 
 	say("setup done");
 	link_close();
 	end_pairing();
+	app.form.can_cancel = true;
 	app.random.ready = false;   // start again from the new rng.seed, which has the Mac's randomness in it
-	snprintf(app.message, sizeof app.message, "%s", "Set up. Connecting…");
+	crypto_wipe(app.form.password, sizeof app.form.password);
 	link_start();
 }
 
@@ -267,7 +277,7 @@ static bool receive(void)
 		if (n > sizeof read_buf) n = sizeof read_buf;
 		if (n > avail) n = avail;
 		int r = pd->network->tcp->read(c, read_buf, n);
-		if (r < 0) { disconnect(net_error((PDNetErr)r)); return false; }
+		if (r < 0) { disconnect(STEP_FIND, net_error((PDNetErr)r)); return false; }
 		if (r == 0) break;
 		heard = true;
 		ssh_receive(app.ssh, read_buf, (size_t)r);
@@ -299,29 +309,29 @@ void link_send(void)
 		ssh_output_done(app.ssh, (size_t)w);
 		app.link.last_tx = now();
 	} else if (w < 0 && w != NET_WRITE_BUSY) {
-		disconnect(net_error((PDNetErr)w));
+		disconnect(STEP_FIND, net_error((PDNetErr)w));
 	}
 }
 
 static void check_pairing(void)
 {
 	ssh_state state = app.ssh->state;
-	if (app.link.pr.error[0]) link_cancel_pairing(app.link.pr.error);
-	else if (state == SSH_FAILED) link_cancel_pairing(app.ssh->error);
+	if (app.link.pr.error[0]) link_cancel_pairing("Setup stopped", app.link.pr.error);
+	else if (state == SSH_FAILED) disconnect(STEP_SIGN_IN, app.ssh->error);
 	else if (state == SSH_CLOSED || app.link.closed) {
 		if (app.link.pr.done) finish_pairing();
-		else if (state == SSH_HOSTKEY) link_cancel_pairing("The Mac stopped waiting (it allows 2 minutes). Try again.");
-		else link_cancel_pairing("The Mac ended setup early.");
+		else if (state == SSH_HOSTKEY) link_cancel_pairing("Timed out", "Your Mac waits 2 minutes for the check.");
+		else link_cancel_pairing("Setup stopped", "The Mac ended it early.");
 	}
 }
 
 static void check_connection(void)
 {
 	if (app.pg->have_list) app.link.next_wait = 0;   // it works: start from a short wait next time
-	if (app.ssh->state == SSH_FAILED) disconnect(app.ssh->error);
-	else if (app.ssh->state == SSH_CLOSED) disconnect("hc connect ended on the Mac.");
-	else if (app.link.closed) disconnect("The Mac closed the connection.");
-	else if (app.link.pager_started && now() - app.link.last_rx > SILENCE_MS) disconnect("No reply from the Mac.");
+	if (app.ssh->state == SSH_FAILED) disconnect(app.link.pager_started ? STEP_FIND : STEP_SIGN_IN, app.ssh->error);
+	else if (app.ssh->state == SSH_CLOSED) disconnect(STEP_HERDR, "hc connect ended on the Mac.");
+	else if (app.link.closed) disconnect(STEP_FIND, "It closed the connection.");
+	else if (app.link.pager_started && now() - app.link.last_rx > SILENCE_MS) disconnect(STEP_FIND, "It stopped answering.");
 }
 
 static void run(void)
@@ -350,16 +360,12 @@ void link_step(void)
 	case ASKING:
 		if (!app.link.access_answered) break;
 		if (app.link.access_allowed) open_connection();
-		else refuse("Network access was refused. Allow it in Settings > Permissions.");
+		else refuse();
 		break;
 	case OPENING:
 		if (!app.link.open_done) break;
 		if (app.link.open_err == NET_OK) start_ssh();
-		else {
-			char why[200];
-			snprintf(why, sizeof why, "Couldn't reach %s: %s.", app.cfg.host, net_error(app.link.open_err));
-			disconnect(why);
-		}
+		else disconnect(STEP_FIND, net_error(app.link.open_err));
 		break;
 	case RUNNING:
 		run();
@@ -375,17 +381,12 @@ void link_step(void)
 // sleeps, which also ends the Mac's side, and connect again on unlock.
 void link_lock(void)
 {
-	if (!app.link.pairing && (app.phase == RUNNING || app.phase == OPENING)) disconnect("The Playdate was locked.");
+	if (!app.link.pairing && (app.phase == RUNNING || app.phase == OPENING)) disconnect(STEP_FIND, "The Playdate was locked.");
 }
 
 void link_pair(void)
 {
 	say("Connect pressed");
-	if (!app.form.host[0] || !app.form.user[0] || !app.form.password[0]) {
-		say("not all filled in");
-		snprintf(app.form.error, sizeof app.form.error, "%s", "Fill in all three first.");
-		return;
-	}
 	uint8_t noise[32], unused[32];
 	pool_digest(noise);
 	rng_init(&app.random.rng, noise, "pair", 4, unused);   // no rng.seed yet: device noise only
@@ -397,7 +398,8 @@ void link_pair(void)
 	snprintf(app.cfg.host, sizeof app.cfg.host, "%s", app.form.host);
 	snprintf(app.cfg.user, sizeof app.cfg.user, "%s", app.form.user);
 	app.cfg.port = 22;
-	app.form.error[0] = 0;
+	app.form.error[0] = app.form.error_title[0] = 0;
+	app.link.next_wait = 0;
 	app.link.pairing = true;
 	connect();
 }

@@ -51,6 +51,43 @@ static void copy_label(char *out, size_t cap, const char *s, const char *e)
 #define MENU_LINES 400   // the last lines of the screen that are searched
 #define MENU_GAP   6     // most lines between options (descriptions, rules)
 
+// An unnumbered menu: "❯ label" and the lines next to it indented to match.
+static bool plain_menu(const char *screen, const char **at, int lines, menu *m)
+{
+	int cursor = -1, column = 0;
+	for (int i = lines - 1; i >= 0 && cursor < 0; i--) {
+		const char *s = at[i], *end = at[i + 1];
+		while (s < end && *s == ' ') s++;
+		if (end - s > 5 && !memcmp(s, "\xE2\x9D\xAF ", 4) && s[4] != ' ') {
+			cursor = i;
+			column = (int)(s - at[i]) + 2;
+		}
+	}
+	if (cursor < 0) return false;
+
+	int top = cursor, bottom = cursor;
+#define IN_MENU(i) ((int)strspn(at[i], " ") == column && at[i] + column < at[(i) + 1] && at[i][column] != '\n' && at[i][column] != '\r')
+	while (top > 0 && IN_MENU(top - 1)) top--;
+	while (bottom + 1 < lines && IN_MENU(bottom + 1)) bottom++;
+#undef IN_MENU
+	// A prompt further up, wrapped onto a second line, looks the same. Only a
+	// menu has "enter to confirm" (or the like) just under it.
+	bool keys = false;
+	for (int i = bottom + 1; i < lines && i <= bottom + 3 && !keys; i++)
+		for (const char *s = at[i]; at[i + 1] - s >= 8 && !keys; s++) keys = !memcmp(s, "nter to ", 8);
+	if (!keys) return false;
+	m->count = bottom - top + 1;
+	if (m->count < 2 || m->count > MENU_MAX_OPTIONS) { m->count = 0; return false; }
+	for (int i = top; i <= bottom; i++) {
+		const char *s = at[i] + column + (i == cursor ? 2 : 0), *e = at[i + 1];   // ❯ is 3 bytes, 1 column
+		while (e > s && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) e--;
+		copy_label(m->label[i - top], MENU_LABEL_SIZE, s, e);
+	}
+	m->cursor = cursor - top;
+	m->start = (size_t)(at[top] - screen);
+	return true;
+}
+
 bool menu_find(const char *screen, menu *m)
 {
 	static const char *at[MENU_LINES + 1];   // line starts; static: big
@@ -82,7 +119,8 @@ bool menu_find(const char *screen, menu *m)
 		int n = option_line(at[i], LINE_END(i), &cur, &l, &le);
 		if (n && cur) { c_line = i; c_num = n; }
 	}
-	if (c_line < 0 || c_num < 1 || c_num > MENU_MAX_OPTIONS) return false;
+	if (c_line < 0) return plain_menu(screen, at, lines, m);
+	if (c_num < 1 || c_num > MENU_MAX_OPTIONS) return false;
 	option_line(at[c_line], LINE_END(c_line), &cur, &l, &le);
 	copy_label(m->label[c_num - 1], MENU_LABEL_SIZE, l, le);
 
@@ -152,7 +190,7 @@ static const char *skip_blanks(const char *s, const char *e)   // spaces, tabs, 
 bool menu_find_suggestion(const char *screen, char *out, size_t cap, size_t *start)
 {
 	out[0] = 0;
-	*start = 0;
+	*start = strlen(screen);
 
 	// The bottom lines, bottom first.
 	enum { N = BOX_BELOW + BOX_LINES + 2 };
@@ -183,6 +221,7 @@ bool menu_find_suggestion(const char *screen, char *out, size_t cap, size_t *sta
 	if (le[top - 1] - s >= 3 && !memcmp(s, "\xE2\x9D\xAF", 3)) s += 3;
 	else if (s < le[top - 1] && *s == '>') s++;
 	else return false;
+	*start = (size_t)(ls[top] - screen);
 
 	// The text, with wrapped lines joined by a space.
 	size_t o = 0;
@@ -195,8 +234,6 @@ bool menu_find_suggestion(const char *screen, char *out, size_t cap, size_t *sta
 		o += strlen(out + o);
 	}
 	out[o] = 0;
-	if (o == 0) return false;
-	*start = (size_t)(ls[top] - screen);
-	return true;
+	return o > 0;
 }
 

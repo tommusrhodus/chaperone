@@ -31,6 +31,7 @@ static int skip(const doc *d, int i)
 
 static bool tok_is(const doc *d, int i, const char *s)
 {
+	if (i < 0) return false;
 	const jsmntok_t *t = &d->t[i];
 	size_t n = (size_t)(t->end - t->start);
 	return t->type == JSMN_STRING && n == strlen(s) && memcmp(d->js + t->start, s, n) == 0;
@@ -154,7 +155,7 @@ static void set_note(pager *p, pager_note_kind kind, const char *fmt, ...)
 
 static int request(pager *p, const char *method, const char *params)
 {
-	char buf[512];
+	char buf[1100];
 	int id = p->next_id++;
 	int n = snprintf(buf, sizeof buf, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}\n",
 	                 id, method, params);
@@ -175,6 +176,8 @@ static void ask_for_list(pager *p, uint32_t now_ms)
 
 void pager_tick(pager *p, uint32_t now_ms, bool watching)
 {
+	p->now_ms = now_ms;
+	if (p->held.on && (int32_t)(now_ms - p->held.until) >= 0) pager_flush(p);
 	watching = watching && !p->watch_refused;
 	if (watching != p->watching) p->list_wanted = true;   // catch up whenever events start or stop
 	p->watching = watching;
@@ -200,23 +203,104 @@ void pager_start(pager *p, uint32_t now_ms)
 	ask_for_list(p, now_ms);
 }
 
-// The agent at index, if it can still be answered.
-static pager_item *waiting(pager *p, int index)
+const char *pager_name(const pager_item *it)
 {
-	if (index < 0 || index >= p->count || p->items[index].answered) return NULL;
-	return &p->items[index];
+	return it->title[0] ? it->title : it->app[0] ? it->app : it->address;
 }
 
-static const char *name_of(const pager_item *it) { return it->title[0] ? it->title : it->address; }
+static bool is_auth(const pager_item *it) { return !strcmp(it->kind, "auth"); }
 
-// Sends an answer: method's parameter `what` (text or keys) with a JSON value.
+bool pager_needs_answer(const pager_item *it) { return !it->finished && !it->answered && !is_auth(it); }
+
+bool pager_holds(const pager *p, const pager_item *it)
+{
+	return p->held.on && !strcmp(p->held.to, it->address);
+}
+
+static pager_item *find(pager *p, const char *address)
+{
+	for (int i = 0; i < p->count; i++)
+		if (!strcmp(p->items[i].address, address)) return &p->items[i];
+	return NULL;
+}
+
+// Puts the list in order. One whose answer is held keeps its place, so
+// undoing it doesn't move anything.
+static bool goes_before(const pager *p, const pager_item *a, const pager_item *b)
+{
+	const pager_item *it[2] = { a, b };
+	int rank[2];
+	for (int i = 0; i < 2; i++)
+		rank[i] = it[i]->answered && !pager_holds(p, it[i]) ? 3 : it[i]->finished ? 2 : is_auth(it[i]) ? 1 : 0;
+	if (rank[0] != rank[1]) return rank[0] < rank[1];
+	return rank[0] == 0 ? a->status_ms < b->status_ms : rank[0] == 2 && a->status_ms > b->status_ms;
+}
+
+static void sort_list(pager *p)
+{
+	for (int i = 1; i < p->count; i++) {
+		static pager_item t;   // static: big for the stack
+		t = p->items[i];
+		int k = i;
+		for (; k > 0 && goes_before(p, &t, &p->items[k - 1]); k--) p->items[k] = p->items[k - 1];
+		p->items[k] = t;
+	}
+}
+
+void pager_undo(pager *p)
+{
+	if (!p->held.on) return;
+	pager_item *it = find(p, p->held.to);
+	if (it) it->answered = false;
+	p->held.on = false;
+	p->note[0] = 0;
+}
+
+void pager_flush(pager *p)
+{
+	if (!p->held.on) return;
+	pager_item *it = find(p, p->held.to);
+	p->held.on = false;
+	snprintf(p->keys_to, sizeof p->keys_to, "%s", p->held.to);
+	snprintf(p->keys_name, sizeof p->keys_name, "%s", it ? pager_name(it) : p->held.to);
+	p->keys_id = request(p, p->held.method, p->held.params);
+	sort_list(p);
+}
+
+// Drops the held answer if what it was answering is gone: someone got there
+// first, or the agent asked something else.
+static void check_held(pager *p, const char *name)
+{
+	if (!p->held.on) return;
+	pager_item *it = find(p, p->held.to);
+	if (it && it->status_ms == p->held.status_ms) return;
+	p->held.on = false;
+	if (it) it->answered = false;
+	set_note(p, NOTE_BAD, "Not sent. %s has %s.", name, it ? "moved on" : "gone");
+}
+
+// The agent at index, if it can still be answered. Sends any answer that's
+// held, since only one is at a time.
+static pager_item *waiting(pager *p, int index)
+{
+	if (index < 0 || index >= p->count || p->items[index].answered || is_auth(&p->items[index])) return NULL;
+	char address[sizeof p->items[0].address];
+	snprintf(address, sizeof address, "%s", p->items[index].address);
+	pager_flush(p);   // this can move it
+	return find(p, address);
+}
+
+// Holds an answer: method's parameter `what` (text or keys) with a JSON value.
 static void answer(pager *p, pager_item *it, const char *method, const char *what, const char *value)
 {
-	char addr[100], params[400];
+	char addr[100];
 	escape(addr, sizeof addr, it->address);
-	snprintf(params, sizeof params, "{\"terminal\":\"%s\",\"%s\":%s}", addr, what, value);
-	p->keys_id = request(p, method, params);
-	snprintf(p->keys_to, sizeof p->keys_to, "%s", it->address);
+	snprintf(p->held.params, sizeof p->held.params, "{\"terminal\":\"%s\",\"%s\":%s}", addr, what, value);
+	p->held.method = method;
+	snprintf(p->held.to, sizeof p->held.to, "%s", it->address);
+	p->held.status_ms = it->status_ms;
+	p->held.until = p->now_ms + PAGER_UNDO_MS;
+	p->held.on = true;
 	it->answered = true;
 }
 
@@ -225,7 +309,7 @@ void pager_answer(pager *p, int index, bool approve)
 	pager_item *it = waiting(p, index);
 	if (!it) return;
 	answer(p, it, "terminal.keys", "keys", approve ? "[\"enter\"]" : "[\"esc\"]");
-	set_note(p, approve ? NOTE_YES : NOTE_NO, "%s: %s", approve ? "Approving" : "Denying", name_of(it));
+	set_note(p, approve ? NOTE_YES : NOTE_NO, "%s %s", approve ? "Approving" : "Denying", pager_name(it));
 }
 
 void pager_pick(pager *p, int index, int from, int to, const char *label)
@@ -246,7 +330,19 @@ void pager_reply(pager *p, int index, bool yes)
 	pager_item *it = waiting(p, index);
 	if (!it || !it->finished) return;
 	answer(p, it, "terminal.send", "text", yes ? "\"yes\"" : "\"no\"");
-	set_note(p, yes ? NOTE_YES : NOTE_NO, "Saying %s: %s", yes ? "yes" : "no", name_of(it));
+	set_note(p, yes ? NOTE_YES : NOTE_NO, "Saying %s: %s", yes ? "yes" : "no", pager_name(it));
+}
+
+void pager_type(pager *p, int index, const char *text)
+{
+	pager_item *it = waiting(p, index);
+	if (!it || !it->finished || !text[0]) return;
+	char value[800];
+	value[0] = '"';
+	escape(value + 1, sizeof value - 2, text);
+	strcat(value, "\"");
+	answer(p, it, "terminal.send", "text", value);
+	set_note(p, NOTE_YES, "Sending: %s", text);
 }
 
 void pager_accept(pager *p, int index, const char *text)
@@ -269,60 +365,138 @@ void pager_read_screen(pager *p, int index)
 
 // ---------------------------------------------------------------- replies
 
+// Copies s to out, at most n bytes of it and only whole characters.
+// Returns false if it didn't all fit.
+static bool copy_text(char *out, size_t cap, const char *s, size_t n)
+{
+	bool fits = n < cap;
+	if (!fits) for (n = cap - 1; n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80; ) n--;
+	memcpy(out, s, n);
+	out[n] = 0;
+	return fits;
+}
+
+void pager_read_msg(pager_item *it, const char *text, const char *cwd)
+{
+	static const char dots[] = "…", dot[] = " · ";
+	size_t len = strlen(text), nd = sizeof dots - 1;
+	it->tool[0] = 0;
+	it->options = 0;
+	it->cut = len >= nd && !strcmp(text + len - nd, dots);   // herdr shortens some
+
+	const char *colon = strstr(text, ": ");
+	if (!strncmp(text, "approve ", 8) && colon && colon > text + 8 && (size_t)(colon - text - 8) < sizeof it->tool &&
+	    !memchr(text + 8, ' ', (size_t)(colon - text - 8))) {
+		copy_text(it->tool, sizeof it->tool, text + 8, (size_t)(colon - text - 8));
+		text = colon + 2;
+		size_t c = strlen(cwd);
+		if (c > 1 && !strncmp(text, cwd, c) && text[c] == '/') text += c + 1;
+		len = strlen(text);
+	} else if (!strncmp(text, "answer: ", 8)) {
+		text += 8;
+		len = strlen(text);
+		// The answers, in brackets at the end: "(This · That)".
+		const char *open = NULL;
+		for (const char *s = strstr(text, " ("); s; s = strstr(s + 1, " (")) if (strstr(s, dot)) open = s;
+		if (open && (text[len - 1] == ')' || it->cut)) {
+			if (!it->cut) {
+				it->options = 1;
+				for (const char *s = strstr(open, dot); s; s = strstr(s + 1, dot)) it->options++;
+			}
+			it->cut = false;   // the question itself is whole
+			len = (size_t)(open - text);
+		}
+	}
+	if (!copy_text(it->msg, sizeof it->msg, text, len)) it->cut = true;
+}
+
+// Terminal titles often start with a spinner or symbol the fonts lack:
+// U+2000 to U+2FFF (punctuation, arrows, dingbats, braille), emoji, and the
+// emoji variation selector. Those are skipped.
+static void clean_title(char *title)
+{
+	const char *s = title;
+	for (;;) {
+		const unsigned char *u = (const unsigned char *)s;
+		if (u[0] == ' ') s++;
+		else if (u[0] == 0xE2 && u[1] && u[2]) s += 3;
+		else if (u[0] == 0xF0 && u[1] == 0x9F && u[2] && u[3]) s += 4;
+		else if (u[0] == 0xEF && u[1] == 0xB8 && u[2] == 0x8F) s += 3;
+		else break;
+	}
+	memmove(title, s, strlen(s) + 1);
+}
+
+// Whether the terminal at token j goes on the list.
+static bool waits(const doc *d, int j, int state, uint64_t turn, bool *finished)
+{
+	*finished = !tok_is(d, state, "blocked");
+	if (!*finished) return true;
+	if (!tok_is(d, state, "done") && !tok_is(d, state, "idle")) return false;
+	int parent = get(d, j, "parent");   // a helper: the agent that started it answers it
+	if (parent >= 0 && d->t[parent].type == JSMN_STRING) return false;
+	char seen[24];
+	get_text(d, get(d, get(d, j, "labels"), "herdr.seen"), seen, sizeof seen);
+	uint64_t read = 0;
+	for (const char *c = seen; *c >= '0' && *c <= '9'; c++) read = read * 10 + (uint64_t)(*c - '0');
+	return turn > read;
+}
+
 static void take_list(pager *p, const doc *d, int terminals)
 {
 	static pager_item old[PAGER_MAX_ITEMS];   // static: too big for the stack
+	static char msg[1024], cwd[256];
+	char held_name[96];
 	int old_count = p->count;
 	memcpy(old, p->items, sizeof old);
+	const pager_item *held = p->held.on ? find(p, p->held.to) : NULL;
+	snprintf(held_name, sizeof held_name, "%s", held ? pager_name(held) : p->held.to);
 
 	p->count = 0;
 	p->agents = 0;
-	int finished_from = 0;
-	for (int pass = 0; pass < 2; pass++) {   // blocked ones, then finished ones
-		if (pass == 1) finished_from = p->count;
+	uint64_t newest = 0;
+	bool arrived = false;
+	for (int pass = 0; pass < 2; pass++) {   // blocked ones first, in case they don't all fit
 		int j = terminals + 1;
 		for (int k = 0; k < d->t[terminals].size && j < d->count; k++, j = skip(d, j)) {
 			if (!tok_is(d, get(d, j, "state"), "live")) continue;
 			int status = get(d, j, "status");
 			if (status < 0 || d->t[status].type != JSMN_OBJECT) continue;
+			uint64_t status_ms = get_u64(d, get(d, j, "status_ms")), turn = get_u64(d, get(d, j, "turn"));
 			if (pass == 0) p->agents++;
-			int state = get(d, status, "state");
-			uint64_t turn = get_u64(d, get(d, j, "turn"));
-			if (pass == 0 && !tok_is(d, state, "blocked")) continue;
-			if (pass == 1) {
-				if (!tok_is(d, state, "done") && !tok_is(d, state, "idle")) continue;
-				int parent = get(d, j, "parent");   // a helper: the agent that started it answers it
-				if (parent >= 0 && d->t[parent].type == JSMN_STRING) continue;
-				char seen[24];
-				get_text(d, get(d, get(d, j, "labels"), "herdr.seen"), seen, sizeof seen);
-				uint64_t read = 0;
-				for (const char *c = seen; *c >= '0' && *c <= '9'; c++) read = read * 10 + (uint64_t)(*c - '0');
-				if (turn <= read) continue;
-			}
+			if (status_ms > newest) newest = status_ms;
+			bool finished;
+			if (!waits(d, j, get(d, status, "state"), turn, &finished) || finished != (pass == 1)) continue;
 			if (p->count == PAGER_MAX_ITEMS) continue;
 
 			pager_item *it = &p->items[p->count++];
 			memset(it, 0, sizeof *it);
 			get_text(d, get(d, j, "address"), it->address, sizeof it->address);
 			get_text(d, get(d, j, "title"), it->title, sizeof it->title);
+			clean_title(it->title);
 			get_text(d, get(d, status, "app"), it->app, sizeof it->app);
 			get_text(d, get(d, status, "kind"), it->kind, sizeof it->kind);
-			get_text(d, get(d, status, "msg"), it->msg, sizeof it->msg);
-			it->status_ms = get_u64(d, get(d, j, "status_ms"));
+			get_text(d, get(d, status, "msg"), msg, sizeof msg);
+			get_text(d, get(d, j, "cwd"), cwd, sizeof cwd);
+			pager_read_msg(it, msg, cwd);
+			it->status_ms = status_ms;
 			it->turn = turn;
-			it->finished = pass == 1;
+			it->finished = finished;
+			bool known = false;
 			for (int o = 0; o < old_count; o++) {
-				if (old[o].answered && old[o].status_ms == it->status_ms &&
-				    strcmp(old[o].address, it->address) == 0) it->answered = true;
+				if (old[o].status_ms != it->status_ms || strcmp(old[o].address, it->address) != 0) continue;
+				known = true;
+				it->answered = old[o].answered;
 			}
+			if (!known && !finished) arrived = true;
 		}
 	}
-	// Finished ones: newest first.
-	for (int a = finished_from + 1; a < p->count; a++) {
-		pager_item t = p->items[a];
-		int b = a;
-		for (; b > finished_from && p->items[b - 1].status_ms < t.status_ms; b--) p->items[b] = p->items[b - 1];
-		p->items[b] = t;
+	check_held(p, held_name);
+	sort_list(p);
+	if (arrived && p->have_list) p->arrivals++;
+	if (newest > p->newest_ms) {
+		if (p->have_list) p->news++;
+		p->newest_ms = newest;
 	}
 	p->have_list = true;
 }
@@ -354,10 +528,13 @@ static void on_line(pager *p, const char *js, size_t len)
 	} else if (id == p->keys_id) {
 		p->keys_id = 0;
 		if (error >= 0) {
+			int kind = get(&d, get(&d, error, "data"), "kind");
 			get_text(&d, get(&d, error, "message"), text, sizeof text);
-			set_note(p, NOTE_BAD, "Not sent: %s", text);
-			for (int i = 0; i < p->count; i++)   // so it can be answered again
-				if (!strcmp(p->items[i].address, p->keys_to)) p->items[i].answered = false;
+			if (tok_is(&d, kind, "not_found") || tok_is(&d, kind, "finished"))
+				set_note(p, NOTE_BAD, "Not sent. %s has gone.", p->keys_name);
+			else set_note(p, NOTE_BAD, "Not sent: %s", text);
+			pager_item *it = find(p, p->keys_to);
+			if (it) { it->answered = false; sort_list(p); }   // so it can be answered again
 		} else {
 			set_note(p, NOTE_YES, "Sent");
 		}

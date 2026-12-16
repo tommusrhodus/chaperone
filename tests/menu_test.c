@@ -72,6 +72,14 @@ int main(void)
 
 	expect("no trailing newline", "Pick one\n❯ 1. Yes\n  2. No", 2, 0, "Yes", "No", "❯ 1. Yes");
 
+	// As Claude Code 2.1.348 drew it, shortened.
+	expect("a menu with no numbers",
+	       " Accessing workspace:\n\n /tmp/example\n\n Claude Code'll be able to read, edit, and execute files here.\n\n"
+	       " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n",
+	       2, 0, "No, exit", "Yes, I trust this folder", " ❯ No, exit");
+	expect("its cursor on the last one", "  One\n  Two\n❯ Three\n\nEnter to select\n", 3, 2, "One", "Three", "  One");
+	expect("a prompt that wrapped is not a menu", "❯ write the tests for the\n  parser next\n\n⏺ Done.\n", 0, 0, "", "", "");
+
 	char big[32 * 1024];
 	size_t n = 0;
 	for (int i = 0; i < 600; i++) n += (size_t)snprintf(big + n, sizeof big - n, "line %d\n", i);

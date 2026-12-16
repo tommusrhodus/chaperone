@@ -1,7 +1,10 @@
 // Talks JSON-RPC to `hc connect` and keeps the list of agents waiting for
-// an answer: terminals whose status is "blocked", then agents that finished
-// a turn nobody has read yet (status "done" or "idle", turn ahead of
-// herdr's `herdr.seen` label), newest first.
+// an answer. In order: terminals whose status is "blocked", longest wait
+// first; those that need a sign-in at the Mac; agents that finished a turn
+// nobody has read yet (status "done" or "idle", turn ahead of herdr's
+// `herdr.seen` label), newest first; and the ones answered from here.
+//
+// An answer is held for a moment before it's sent, so it can be undone.
 //
 // A second `hc connect`, on the SSH watch channel, runs events.subscribe
 // (which leaves that connection carrying nothing else), and terminal.list
@@ -37,7 +40,10 @@ typedef struct {
 	char     title[96];
 	char     app[32];
 	char     kind[16];
-	char     msg[192];
+	char     tool[16];    // for a permission: what it wants to use, like "Bash", or ""
+	char     msg[512];    // the command or path for a tool, or the question
+	bool     cut;         // msg isn't all of it
+	int      options;     // a question's answers, if it listed them
 	uint64_t status_ms;   // when this status began
 	uint64_t turn;        // goes up each time the status leaves "working"
 	bool     finished;    // finished a turn and waits for a reply; not blocked
@@ -55,10 +61,14 @@ typedef struct {
 	void         *send_ctx;
 
 	pager_item items[PAGER_MAX_ITEMS];
-	int        count;        // listed agents: blocked ones first, then finished ones
+	int        count;
 	int        agents;       // live terminals that report a status
 	bool       have_list;
+	int        arrivals;     // goes up when an agent starts waiting for an answer
+	uint64_t   newest_ms;    // the latest status_ms seen on any agent
+	int        news;         // goes up when that changes after the first list
 
+	uint32_t now_ms;         // pager_tick's clock
 	int  next_id;
 	int      list_id;        // terminal.list in flight, or 0
 	uint32_t list_asked_ms;  // when it last asked
@@ -67,9 +77,19 @@ typedef struct {
 	bool     watch_refused;  // events.subscribe answered with an error
 	int  keys_id;            // an answer in flight, or 0
 	char keys_to[48];        // and the agent it's for
+	char keys_name[96];
 	int  read_id;
 
-	char note[128];          // last result to show briefly
+	struct {                 // the answer that waits to be sent, if on
+		bool        on;
+		uint32_t    until;
+		char        to[48];      // the agent, and what it was asking
+		uint64_t    status_ms;
+		const char *method;
+		char        params[1000];
+	} held;
+
+	char note[200];          // last result to show briefly
 	pager_note_kind note_kind;
 	int  note_serial;        // goes up with each new note
 
@@ -92,7 +112,27 @@ void pager_start(pager *p, uint32_t now_ms);
 
 // Call every frame with a millisecond clock: asks for the list when due.
 // watching: the watch channel runs (ssh_watching), so ask only on events.
+// Sends the held answer once its time is up.
 void pager_tick(pager *p, uint32_t now_ms, bool watching);
+
+#define PAGER_UNDO_MS 2000
+
+// Every answer below waits PAGER_UNDO_MS, or until the next one, before it's
+// sent. pager_undo drops it; pager_flush sends it now.
+void pager_undo(pager *p);
+void pager_flush(pager *p);
+bool pager_holds(const pager *p, const pager_item *it);   // this agent's answer is waiting
+
+// What to call an agent.
+const char *pager_name(const pager_item *it);
+
+// Whether it waits for an answer that can be given from here.
+bool pager_needs_answer(const pager_item *it);
+
+// Reads a status message as Claude Code writes it into tool, msg, cut and
+// options: "approve Bash: ls -la", "answer: Which one? (This · That)", or
+// anything else as it is. cwd, where the agent runs, is left off paths.
+void pager_read_msg(pager_item *it, const char *text, const char *cwd);
 
 // Bytes from `hc connect`.
 void pager_data(pager *p, const uint8_t *data, size_t size);
@@ -109,6 +149,9 @@ void pager_pick(pager *p, int index, int from, int to, const char *label);
 
 // Types "yes" or "no" into the finished agent at index and presses Enter.
 void pager_reply(pager *p, int index, bool yes);
+
+// The same with any text.
+void pager_type(pager *p, int index, const char *text);
 
 // Sends what's in the finished agent's input box, its suggested reply
 // (shown as text, for the note): Right to accept it, then Enter.

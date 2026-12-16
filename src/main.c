@@ -1,8 +1,10 @@
-// Chaperone: lists the herdr agents waiting for an answer, and approves
-// (Enter) or denies (Esc) them, over SSH to the Mac's `hc connect`.
+// Chaperone: lists the herdr agents waiting for an answer, and sends them
+// one, over SSH to the Mac's `hc connect`. The buttons mean the same on
+// every screen:
 //
-//   Up/Down  pick an agent       A  approve     B  deny
-//   Right    read its screen     Left  back     Crank  scroll the screen
+//   A  yes, do it       B  no, or undo
+//   Right  open         Left  back
+//   Up/Down  move       Crank  scroll
 //
 // The first time, it sets itself up like the Herdr phone app: you type the
 // Mac's address, user name and password, check the Mac's key fingerprint,
@@ -61,31 +63,40 @@ static target current_target(void)
 		t.status_ms = app.pg->items[i].status_ms;
 	}
 	t.screen = app.peek.open && peek_loaded() ? app.pg->screen_serial : -1;
+	t.undo = !app.peek.open && app.pg->held.on;
 	return t;
 }
 
-// False when something arrived since the last drawing that replaced the
-// agent, its request or its screen: a press then was meant for the old one,
-// and mustn't answer the new one unseen.
-bool as_drawn(void)
+#define SETTLE_MS 400   // about as long as it takes to see a change and stop a press
+
+// Call before input, which changes the target itself. Anything else that
+// does is the Mac, or time running out.
+static void notice_change(void)
 {
 	target t = current_target();
-	return memcmp(&t, &app.pace.drawn, sizeof t) == 0;
+	if (memcmp(&t, &app.pace.drawn, sizeof t) != 0) app.pace.changed_at = now();
 }
+
+// False when the agent, its request, its screen or the chance to undo has
+// just changed by itself: a press then was meant for the old one, and mustn't
+// answer the new one unseen.
+bool as_drawn(void) { return now() - app.pace.changed_at >= SETTLE_MS; }
 
 static int draws;   // how many, for the log
 
-static void draw_if_changed(void)
+// Returns whether it drew.
+static bool draw_if_changed(void)
 {
 	// The keyboard draws itself over the screen, so it needs a fresh one each frame.
 	static bool keyboard;
 	bool due = app.pace.redraw || app.form.keyboard || keyboard || (app.pace.timed && past(app.pace.redraw_at));
 	keyboard = app.form.keyboard;
-	if (!due) return;
+	if (!due) return false;
 	app.pace.redraw = app.pace.timed = false;
 	draw_screen();
 	app.pace.drawn = current_target();
 	draws++;
+	return true;
 }
 
 static void set_pace(void)
@@ -122,39 +133,121 @@ static void log_work(float started)
 
 // ---------------------------------------------------------------- each frame
 
-// "set up again" in the Playdate's menu. The next frame does it.
-static bool setup_again;
+// The Playdate's menu: "change mac", which the next frame does, and two
+// switches.
+static bool change_mac;
+static PDMenuItem *sounds_item, *awake_item;
 
-static void on_menu_setup(void *ud)
+static void on_change_mac(void *ud)
 {
 	(void)ud;
-	setup_again = true;
+	change_mac = true;
 }
+
+static void on_switch(void *ud)
+{
+	(void)ud;
+	app.prefs.sounds = pd->system->getMenuItemValue(sounds_item);
+	app.prefs.awake = pd->system->getMenuItemValue(awake_item);
+	char text[32];
+	int n = snprintf(text, sizeof text, "sounds=%d\nawake=%d\n", app.prefs.sounds, app.prefs.awake);
+	if (!write_file("prefs.txt", text, n)) say("couldn't save prefs.txt");
+}
+
+static void add_menu(void)
+{
+	char text[64];
+	int n = read_file("prefs.txt", text, sizeof text - 1);
+	text[n > 0 ? n : 0] = 0;
+	app.prefs.sounds = !strstr(text, "sounds=0");   // both are on until switched off
+	app.prefs.awake = !strstr(text, "awake=0");
+	pd->system->addMenuItem("change mac", on_change_mac, NULL);
+	sounds_item = pd->system->addCheckmarkMenuItem("sounds", app.prefs.sounds, on_switch, NULL);
+	awake_item = pd->system->addCheckmarkMenuItem("stay awake", app.prefs.awake, on_switch, NULL);
+}
+
+// While connected, the Playdate doesn't lock by itself if "stay awake" is on.
+static void keep_awake(void)
+{
+	static bool on;
+	bool want = app.prefs.awake && list_ready();
+	if (want == on) return;
+	on = want;
+	pd->system->setAutoLockDisabled(want);
+}
+
+// Two short notes when an agent starts waiting for an answer.
+static void chirp(void)
+{
+	static PDSynth *synth;
+	if (!synth) {
+		synth = pd->sound->synth->newSynth();
+		if (!synth) return;
+		pd->sound->synth->setWaveform(synth, kWaveformTriangle);
+		pd->sound->synth->setReleaseTime(synth, 0.05f);
+	}
+	uint32_t t = pd->sound->getCurrentTime();   // in samples, 44,100 a second
+	pd->sound->synth->playNote(synth, 1047, 0.35f, 0.06f, t);
+	pd->sound->synth->playNote(synth, 1568, 0.35f, 0.08f, t + 4410);
+}
+
+// After the pager has read what arrived. Its counts start again with each
+// connection.
+static void notice_news(void)
+{
+	const pager *p = app.pg;
+	if (p->news > app.list.news) {   // a status that changed just now tells the Mac's time
+		unsigned ms;
+		int64_t s = (int64_t)pd->system->getSecondsSinceEpoch(&ms) + EPOCH_2000;
+		app.list.clock_ahead = s * 1000 + ms - (int64_t)p->newest_ms;
+	}
+	if (p->arrivals > app.list.arrivals && app.prefs.sounds) chirp();
+	app.list.news = p->news;
+	app.list.arrivals = p->arrivals;
+}
+
+// Whether to hint at the crank: it's docked, there's more to read, and the
+// screen has just opened.
+static bool hint_crank(void)
+{
+	return list_ready() && app.peek.open && !app.form.editing && app.peek.crank_y && !past(app.peek.hint_until) &&
+	       pd->system->isCrankDocked();
+}
+
+static bool want_crank, drew;   // as of the last frame
 
 static void update(void)
 {
 #ifdef DEMO
 	demo_update();
+	want_crank = drew = hint_crank();
 	return;
 #endif
 #ifdef LOG_FILE
 	float started = pd->system->getElapsedTime();
 #endif
-	if (setup_again) {
-		setup_again = false;
-		link_cancel_pairing(NULL);
-		go_to_setup();
+	if (change_mac && !app.form.editing) {
+		change_mac = false;
+		if (app.phase != SETUP) {
+			if (app.link.pairing) link_cancel_pairing(NULL, NULL);
+			else { link_close(); go_to_setup(); }
+		}
 	}
 	gather_noise();
 	link_step();
+	notice_news();
+	keep_awake();
 	if (list_ready()) {
 		if (app.pg->count > 0 && find_item(app.list.selected) < 0)   // it left: pick the first
 			snprintf(app.list.selected, sizeof app.list.selected, "%s", app.pg->items[0].address);
 		if (app.peek.open) peek_follow();
 	}
+	notice_change();
 	input();
 	link_send();
-	draw_if_changed();
+	if (want_crank && !hint_crank()) redraw();   // take the hint away
+	drew = draw_if_changed();
+	want_crank = hint_crank();   // asked again: drawing finds out whether there's more to read
 	set_pace();
 #ifdef LOG_FILE
 	log_work(started);
@@ -170,8 +263,6 @@ static void update(void)
 }
 
 #ifdef FRAME_DUMP
-PDButtons test_pushed;
-
 // Test builds only: saves the screen as a PBM in the data folder.
 void dump_frame(const char *name)
 {
@@ -186,6 +277,15 @@ void dump_frame(const char *name)
 
 // ---------------------------------------------------------------- starting
 
+static bool load_config(void)
+{
+	char text[2048];
+	int n = read_file("config.txt", text, sizeof text);
+	bool ok = n > 0 && !config_parse(&app.cfg, text, (size_t)n);
+	crypto_wipe(text, sizeof text);
+	return ok;
+}
+
 void go_to_setup(void)
 {
 	if (app.random.ready) {   // setup picks keys from the pool alone, so add what we have
@@ -196,9 +296,19 @@ void go_to_setup(void)
 	}
 	snprintf(app.form.host, sizeof app.form.host, "%s", app.cfg.host);
 	snprintf(app.form.user, sizeof app.form.user, "%s", app.cfg.user);
-	app.form.field = app.form.host[0] ? F_PASSWORD : F_HOST;
-	app.form.error[0] = 0;
+	app.form.field = F_HOST;
+	app.form.dial.open = false;
+	app.form.error[0] = app.form.error_title[0] = 0;
 	set_phase(SETUP);
+}
+
+void cancel_setup(void)
+{
+	if (!load_config()) { app.form.can_cancel = false; return; }
+	crypto_wipe(app.form.password, sizeof app.form.password);
+	app.link.next_wait = 0;
+	app.random.ready = false;   // the saved connection starts from rng.seed
+	link_start();
 }
 
 // setup.txt (host=, user=, password= lines), copied in from the Mac, fills
@@ -222,7 +332,7 @@ static void prefill(void)
 		line = next;
 	}
 	crypto_wipe(text, sizeof text);
-	app.form.field = F_CONNECT;
+	app.form.field = F_CONNECT;   // or the first one left empty: see input_setup
 	say("setup filled in from setup.txt (deleted)");
 }
 
@@ -247,24 +357,21 @@ static void start(void)
 	demo_start();
 	return;
 #endif
-	pd->system->addMenuItem("set up again", on_menu_setup, NULL);
-
-	char text[2048];
-	int n = read_file("config.txt", text, sizeof text);
-	const char *bad = n > 0 ? config_parse(&app.cfg, text, (size_t)n) : "missing";
-	crypto_wipe(text, sizeof text);
-	if (bad) {
-		go_to_setup();
-		prefill();
-	} else {
-		snprintf(app.message, sizeof app.message, "Starting…");
-		link_start();
-	}
+	add_menu();
+	app.form.can_cancel = load_config();
+	if (app.form.can_cancel) { link_start(); return; }
+	memset(&app.cfg, 0, sizeof app.cfg);
+	go_to_setup();
+	char seen;
+	app.form.intro = read_file("seen", &seen, 1) != 1;
+	prefill();
 }
 
 // ---------------------------------------------------------------- Lua bridge
 
-// chaperone.update(keyboardShowing, textSoFar or nil)
+// chaperone.update(keyboardShowing, textSoFar or nil) -> where the bottom of
+// the crank hint goes, or nil. It moves only while the app is awake, and in
+// between has to be drawn again only over a new drawing.
 static int lua_update(lua_State *L)
 {
 	(void)L;
@@ -272,7 +379,9 @@ static int lua_update(lua_State *L)
 	if (app.form.editing && !pd->lua->argIsNil(2))
 		snprintf(app.form.draft, sizeof app.form.draft, "%s", pd->lua->getArgString(2));
 	update();
-	return 0;
+	if (want_crank && (drew || app.pace.fps == ACTIVE_FPS)) pd->lua->pushInt(app.peek.crank_y);
+	else pd->lua->pushNil();
+	return 1;
 }
 
 // chaperone.wantsText() -> field, text  (or nil)
@@ -292,14 +401,11 @@ static int lua_set_text(lua_State *L)
 {
 	(void)L;
 	int f = pd->lua->getArgInt(1);
-	if (!pd->lua->argIsNil(2)) {
-		const char *t = pd->lua->getArgString(2);
-		if (f == F_HOST) snprintf(app.form.host, sizeof app.form.host, "%s", t);
-		if (f == F_USER) snprintf(app.form.user, sizeof app.form.user, "%s", t);
-		if (f == F_PASSWORD) snprintf(app.form.password, sizeof app.form.password, "%s", t);
-		if (f < F_CONNECT) app.form.field = f + 1;
-	}
+	const char *text = pd->lua->argIsNil(2) ? NULL : pd->lua->getArgString(2);
 	app.form.editing = false;
+	if (f == F_REPLY) peek_typed(text);
+	else form_typed(f, text);
+	redraw();
 	crypto_wipe(app.form.draft, sizeof app.form.draft);
 	return 0;
 }
@@ -340,6 +446,13 @@ int eventHandler(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
 #ifdef FRAME_DUMP
 		pd->lua->addFunction(lua_test_push, "chaperone.testPush", &err);
 #endif
+	} else if (event == kEventPause) {
+		// No frames run while the menu's open, and the app may be quit from it.
+		if (list_ready()) {
+			pager_flush(app.pg);
+			link_send();
+		}
+		pd->system->setMenuImage(draw_menu_image(), 0);
 	} else if (event == kEventLock) {
 		link_lock();
 	} else if (event == kEventUnlock || event == kEventResume) {

@@ -232,6 +232,14 @@ int count_lines(LCDFont *f, const char *s, int w, int max)
 	return wrap(f, s, w, lines, max < PARA_MAX ? max : PARA_MAX, &cut);
 }
 
+bool fits_lines(LCDFont *f, const char *s, int w, int max)
+{
+	span lines[PARA_MAX];
+	bool cut;
+	wrap(f, s, w, lines, max < PARA_MAX ? max : PARA_MAX, &cut);
+	return !cut;
+}
+
 int pitch_of(LCDFont *f)
 {
 	// The mono font's cell is trimmed to its ink: 1 px between lines.
@@ -268,9 +276,8 @@ LCDColor other(LCDColor c) { return c == kColorWhite ? kColorBlack : kColorWhite
 
 void icon_kind(const pager_item *it, int x, int y, LCDColor c)
 {
-	if (it->answered) {                                   // a tick
-		pd->graphics->drawLine(x + 2, y + 8, x + 6, y + 12, 3, c);
-		pd->graphics->drawLine(x + 6, y + 12, x + 14, y + 3, 3, c);
+	if (it->answered) {
+		icon_tick(x, y, c);
 	} else if (it->finished || is_question(it)) {         // a speech bubble with "..." or "?"
 		pd->graphics->fillRoundRect(x, y, 16, 13, 4, c);
 		pd->graphics->fillTriangle(x + 3, y + 11, x + 9, y + 11, x + 3, y + 16, c);
@@ -290,24 +297,30 @@ void icon_kind(const pager_item *it, int x, int y, LCDColor c)
 	}
 }
 
+void icon_tick(int x, int y, LCDColor c)
+{
+	pd->graphics->drawLine(x + 2, y + 8, x + 6, y + 12, 3, c);
+	pd->graphics->drawLine(x + 6, y + 12, x + 14, y + 3, 3, c);
+}
+
+void icon_cross(int x, int y, LCDColor c)
+{
+	pd->graphics->drawLine(x + 3, y + 3, x + 13, y + 13, 3, c);
+	pd->graphics->drawLine(x + 13, y + 3, x + 3, y + 13, 3, c);
+}
+
+void icon_warn(int x, int y, LCDColor c)
+{
+	pd->graphics->fillTriangle(x + 8, y, x + 16, y + 15, x, y + 15, c);
+	pd->graphics->fillRect(x + 7, y + 5, 3, 5, other(c));
+	pd->graphics->fillRect(x + 7, y + 11, 3, 2, other(c));
+}
+
 void icon_alert(int cx, int y, LCDColor c)
 {
 	pd->graphics->fillTriangle(cx, y, cx + 22, y + 38, cx - 22, y + 38, c);
 	pd->graphics->fillRect(cx - 2, y + 12, 5, 14, other(c));
 	pd->graphics->fillRect(cx - 2, y + 29, 5, 5, other(c));
-}
-
-void icon_wifi(int cx, int y, bool off, LCDColor c)
-{
-	for (int r = 0; r < 3; r++) {
-		int rad = 14 + r * 10;
-		pd->graphics->drawEllipse(cx - rad, y + 42 - rad, rad * 2, rad * 2, 5, -45, 45, c);
-	}
-	pd->graphics->fillEllipse(cx - 5, y + 34, 10, 10, 0, 360, c);
-	if (off) {
-		pd->graphics->drawLine(cx - 22, y + 4, cx + 22, y + 44, 9, other(c));
-		pd->graphics->drawLine(cx - 22, y + 4, cx + 22, y + 44, 4, c);
-	}
 }
 
 void icon_mug(int cx, int y, LCDColor c)
@@ -346,10 +359,6 @@ int key_mark(char key, int x, int y, LCDColor c)
 	case 'B': return draw_line(font.bold, "Ⓑ", x, y - 1, W, c);
 	case 'R': pd->graphics->fillTriangle(x, y + 2, x + 8, y + 8, x, y + 14, c); return 9;
 	case 'L': pd->graphics->fillTriangle(x + 8, y + 2, x, y + 8, x + 8, y + 14, c); return 9;
-	case 'V':
-		pd->graphics->fillTriangle(x + 5, y, x + 10, y + 6, x, y + 6, c);
-		pd->graphics->fillTriangle(x, y + 9, x + 10, y + 9, x + 5, y + 15, c);
-		return 11;
 	case 'C':   // the crank: a turning arrow
 		pd->graphics->drawEllipse(x, y + 2, 14, 14, 2, 60, 360, c);
 		pd->graphics->fillTriangle(x + 7, y - 1, x + 14, y + 3, x + 7, y + 7, c);
@@ -360,14 +369,15 @@ int key_mark(char key, int x, int y, LCDColor c)
 
 // ---------------------------------------------------------------- chrome
 
-// Title on the left; on the right, the label and a black pill.
-void draw_header(const char *title, const char *label, const char *pill)
+// Title on the left; on the right, the label and the pill.
+void draw_header(const char *title, const char *label, const char *pill, pill_kind kind)
 {
 	int right = W - MARGIN;
 	if (pill && pill[0]) {
 		int w = width_of(font.tiny, pill) + 12;
-		pd->graphics->fillRoundRect(right - w, 5, w, 16, 8, kColorBlack);
-		draw_text(font.tiny, pill, right - w + 6, 5, kColorWhite);
+		if (kind == PILL_BLACK) pd->graphics->fillRoundRect(right - w, 5, w, 16, 8, kColorBlack);
+		else pd->graphics->drawRoundRect(right - w, 5, w, 16, 8, 1, kColorBlack);
+		draw_text(font.tiny, pill, right - w + 6, 5, kind == PILL_BLACK ? kColorWhite : kColorBlack);
 		right -= w + 6;
 	}
 	int lw = 0;
@@ -383,54 +393,111 @@ void draw_header(const char *title, const char *label, const char *pill)
 
 #define NOTE_MS 3000
 
-// True while the pager's latest note should show.
+// True while the pager's latest note should show: for a moment, or as long
+// as the answer it's about can be undone.
 static bool note_showing(void)
 {
 	if (app.pg->note_serial != app.note_serial) {
 		app.note_serial = app.pg->note_serial;
 		app.note_until = now() + NOTE_MS;
 	}
-	if (!app.pg->note[0] || past(app.note_until)) return false;
+	if (!app.pg->note[0]) return false;
+	if (app.pg->held.on) return true;
+	if (past(app.note_until)) return false;
 	redraw_in(app.note_until - now());
 	return true;
 }
 
-// The button legend, or for a moment after something happens, a toast.
-void draw_footer(const hint *hints, int n)
+static void draw_toast(void)
 {
-	if (note_showing()) {
-		pd->graphics->fillRect(0, FOOT_Y, W, H - FOOT_Y, kColorBlack);
-		int x = MARGIN;
-		switch (app.pg->note_kind) {
-		case NOTE_BAD:
-			pd->graphics->fillTriangle(x + 7, FOOT_Y + 4, x + 15, FOOT_Y + 19, x - 1, FOOT_Y + 19, kColorWhite);
-			pd->graphics->fillRect(x + 6, FOOT_Y + 9, 3, 5, kColorBlack);
-			pd->graphics->fillRect(x + 6, FOOT_Y + 15, 3, 2, kColorBlack);
-			break;
-		case NOTE_NO:
-			pd->graphics->drawLine(x + 2, FOOT_Y + 6, x + 12, FOOT_Y + 16, 3, kColorWhite);
-			pd->graphics->drawLine(x + 12, FOOT_Y + 6, x + 2, FOOT_Y + 16, 3, kColorWhite);
-			break;
-		case NOTE_YES:
-			pd->graphics->drawLine(x + 1, FOOT_Y + 11, x + 5, FOOT_Y + 15, 3, kColorWhite);
-			pd->graphics->drawLine(x + 5, FOOT_Y + 15, x + 13, FOOT_Y + 6, 3, kColorWhite);
-			break;
-		}
-		draw_line(font.bold, app.pg->note, x + 22, FOOT_Y + 2, W - x - 22 - MARGIN, kColorWhite);
-		return;
+	pd->graphics->fillRect(0, FOOT_Y, W, H - FOOT_Y, kColorBlack);
+	int right = W - MARGIN;
+	if (app.pg->held.on) {   // Undo, over a line that drains
+		int w = key_mark('B', -W, 0, kColorWhite) + 4 + width_of(font.bold, "Undo"), x = right - w;
+		draw_text(font.bold, "Undo", x + key_mark('B', x, FOOT_Y + 2, kColorWhite) + 4, FOOT_Y + 1, kColorWhite);
+		int left = past(app.pg->held.until) ? 0 : (int)(app.pg->held.until - now());
+		pd->graphics->fillRect(x, H - 3, w * left / PAGER_UNDO_MS, 2, kColorWhite);
+		redraw_in(50);
+		right = x - 12;
 	}
-	if (n == 0) return;
+	switch (app.pg->note_kind) {
+	case NOTE_BAD: icon_warn(MARGIN, FOOT_Y + 4, kColorWhite); break;
+	case NOTE_NO:  icon_cross(MARGIN, FOOT_Y + 4, kColorWhite); break;
+	case NOTE_YES: icon_tick(MARGIN, FOOT_Y + 4, kColorWhite); break;
+	}
+	draw_line(font.bold, app.pg->note, MARGIN + 22, FOOT_Y + 2, right - MARGIN - 22, kColorWhite);
+}
+
+void draw_footer(legend l)
+{
+	if (note_showing()) { draw_toast(); return; }
+	if (!l.a && !l.b && !l.text && !l.arrow) return;
 	pd->graphics->drawLine(0, FOOT_Y, W, FOOT_Y, 1, kColorBlack);
-	int x = MARGIN;
-	for (int i = 0; i < n; i++) {
-		x += key_mark(hints[i].key, x, FOOT_Y + 4, kColorBlack) + 4;
-		x += draw_line(font.small, hints[i].label, x, FOOT_Y + 2, W - MARGIN - x, kColorBlack) + 14;
+	int x = MARGIN, y = FOOT_Y + 2;
+	if (l.text) draw_text(font.small, l.text, x, y, kColorBlack);
+	if (l.a) {
+		x += key_mark('A', x, y + 2, kColorBlack) + 4;
+		x += draw_line(font.small, l.a, x, y, W, kColorBlack) + 14;
+	}
+	if (l.b) {
+		x += key_mark('B', x, y + 2, kColorBlack) + 4;
+		draw_line(font.small, l.b, x, y, W, kColorBlack);
+	}
+	if (l.arrow) {
+		int tx = W - MARGIN - width_of(font.small, l.arrow_does);
+		draw_text(font.small, l.arrow_does, tx, y, kColorBlack);
+		key_mark(l.arrow, tx - 13, y + 2, kColorBlack);
 	}
 }
 
-void scroll_bar(int y, int track, int thumb, int at, int last, LCDColor c)
+void scroll_bar(int x, int y, int track, int thumb, int at, int last, LCDColor c)
 {
 	if (thumb < 12) thumb = 12;
-	pd->graphics->fillRect(W - 4, y, 2, track, GRAY);
-	pd->graphics->fillRoundRect(W - 5, y + (last > 0 ? (track - thumb) * at / last : 0), 4, thumb, 2, c);
+	if (thumb > track) thumb = track;
+	pd->graphics->fillRoundRect(x, y + (last > 0 ? (track - thumb) * at / last : 0), 3, thumb, 1, c);
+}
+
+int chip_width(const char *label) { return width_of(font.tiny, label) + 8; }
+
+void draw_chip(const char *label, int x, int y, LCDColor c)
+{
+	pd->graphics->drawRoundRect(x, y, chip_width(label), 15, 4, 1, c);
+	draw_text(font.tiny, label, x + 4, y, c);
+}
+
+void draw_progress(int x, int y, int w, int done, int of)
+{
+	if (done > of) done = of;
+	pd->graphics->drawRoundRect(x, y, w, 7, 3, 1, kColorBlack);
+	if (of > 0 && w * done / of >= 4) pd->graphics->fillRoundRect(x, y, w * done / of, 7, 3, kColorBlack);
+}
+
+#define CARET_MS 500
+
+static bool caret_on(void)
+{
+#ifdef DEMO
+	return true;   // so frame dumps always catch it
+#endif
+	redraw_in(CARET_MS - now() % CARET_MS);
+	return (now() / CARET_MS) % 2 == 0;
+}
+
+// A box with text in it, and a caret while it's typed into.
+void draw_field(int x, int y, int w, const char *text, bool secret, bool focused, bool editing)
+{
+	LCDColor c = focused ? kColorWhite : kColorBlack;
+	if (focused) pd->graphics->fillRoundRect(x, y, w, 26, 4, kColorBlack);
+	else pd->graphics->drawRoundRect(x, y, w, 26, 4, editing ? 2 : 1, kColorBlack);
+	int tx = x + 8, end = tx;
+	if (secret) {
+		int n = (int)strlen(text), most = (w - 24) / 10;
+		if (n > most) n = most;
+		for (int i = 0; i < n; i++) pd->graphics->fillEllipse(tx + i * 10, y + 10, 7, 7, 0, 360, c);
+		end = tx + n * 10;
+	} else if (text[0]) {
+		end = tx + (editing ? draw_line_end(font.small, text, tx, y + 3, w - 22, c)
+		                    : draw_line(font.small, text, tx, y + 3, w - 16, c));
+	}
+	if (editing && caret_on()) pd->graphics->fillRect(end + 1, y + 4, 2, 18, kColorBlack);
 }

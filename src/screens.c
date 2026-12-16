@@ -1,38 +1,10 @@
-// The screens, all but an agent's own (peek.c): the list, the setup form, the
-// fingerprint check, and the ones that only report what's going on.
+// The list of agents, the connection checklist, and the choice of screen.
+// Setup's screens are in setup.c, and an agent's own in peek.c.
 #include "draw.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-
-// ---------------------------------------------------------------- status
-
-// A screen with no list: an icon (or a spinner), a headline and a detail,
-// centred in the space under the header, with room for `extra` below.
-// icon: 's' a spinner, '!' an alert, 'w' Wi-Fi, 'o' Wi-Fi off. Returns the y
-// just under the detail.
-static int draw_status(int icon, const char *headline, const char *detail, int extra)
-{
-	int cx = W / 2;
-	int n1 = count_lines(font.big, headline, W - 48, 2);
-	int n2 = detail && detail[0] ? count_lines(font.small, detail, W - 72, 3) : 0;
-	int total = 46 + 12 + n1 * 26 + (n2 ? 4 + n2 * PITCH : 0) + extra - 6;
-	int y = HEAD_H + (H - HEAD_H - total) / 2;
-	switch (icon) {
-	case 's': spinner(cx, y + 22, 20); break;
-	case '!': icon_alert(cx, y + 4, kColorBlack); break;
-	case 'w': icon_wifi(cx, y, false, kColorBlack); break;
-	case 'o': icon_wifi(cx, y, true, kColorBlack); break;
-	}
-	y += 46 + 12;
-	draw_para(font.big, headline, cx, y, W - 48, 2, kColorBlack, kAlignTextCenter);
-	y += n1 * 26;
-	if (n2) {
-		draw_para(font.small, detail, cx, y + 4, W - 72, 3, kColorBlack, kAlignTextCenter);
-		y += 4 + n2 * PITCH;
-	}
-	return y;
-}
 
 // ---------------------------------------------------------------- the list
 
@@ -43,324 +15,270 @@ int find_item(const char *address)
 	return -1;
 }
 
-// Terminal titles often start with a spinner or symbol the fonts lack:
-// U+2000 to U+2FFF (punctuation, arrows, dingbats, braille), emoji, and
-// the emoji variation selector. Those are skipped.
-static const char *clean_title(const char *s)
-{
-	for (;;) {
-		const unsigned char *u = (const unsigned char *)s;
-		if (u[0] == ' ') s++;
-		else if (u[0] == 0xE2 || (u[0] == 0xF0 && u[1] == 0x9F) || (u[0] == 0xEF && u[1] == 0xB8 && u[2] == 0x8F))
-			s += byte_at(s, 1);
-		else return s;
-	}
-}
-
-const char *item_name(const pager_item *it)
-{
-	const char *t = clean_title(it->title);
-	return t[0] ? t : it->app[0] ? it->app : it->address;
-}
-
-static const char *item_detail(const pager_item *it)
-{
-	if (it->answered) return "Answered. Waiting for it to move on…";
-	if (it->msg[0]) return it->msg;
-	if (it->finished) return "Finished its turn. Read it, then say yes or no.";
-	if (!strcmp(it->kind, "permission")) return "Wants your permission to go on.";
-	if (!strcmp(it->kind, "question")) return "Has a question for you.";
-	if (!strcmp(it->kind, "auth")) return "Needs you to sign in.";
-	return "Waiting for you.";
-}
-
 bool is_question(const pager_item *it) { return !strcmp(it->kind, "question"); }
+bool is_auth(const pager_item *it) { return !strcmp(it->kind, "auth"); }
 
-// An agent's own words are set in the mono font; Chaperone's are not.
-static LCDFont *detail_font(const pager_item *it)
+#define ROW_H      44
+#define ANSWERED_H 24                   // an answered one is a single line
+#define TEXT_X     34
+#define DETAIL_W   (W - 22 - TEXT_X)    // fits beside the scroll bar too
+
+static bool sending(const pager_item *it) { return pager_holds(app.pg, it); }
+static bool one_line(const pager_item *it) { return it->answered && !sending(it); }
+
+// What a tool does, for its chip.
+static const char *verb(const char *tool)
 {
-	return !it->answered && it->msg[0] ? font.mono : font.small;
+	static const char *known[][2] = { { "Bash", "RUN" }, { "Update", "EDIT" } };
+	for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
+		if (!strcmp(tool, known[i][0])) return known[i][1];
+	static char upper[16];
+	size_t n = 0;
+	for (; tool[n] && n + 1 < sizeof upper; n++) upper[n] = (char)toupper((unsigned char)tool[n]);
+	upper[n] = 0;
+	return upper;
 }
 
-#define ROW_H       46
-#define TEXT_X      34
-#define DETAIL_W    (W - 22 - TEXT_X)   // fits beside the scroll bar too
-
-// The selected row shows up to three lines of detail.
-static int selected_height(const pager_item *it)
+static const char *detail_of(const pager_item *it, bool selected)
 {
-	LCDFont *f = detail_font(it);
-	return 28 + pitch_of(f) * count_lines(f, item_detail(it), DETAIL_W, 3) + 7;
+	if (is_auth(it)) return selected ? "Signed out. Sign in on the Mac to carry on." : "Sign in on the Mac";
+	if (it->msg[0]) return it->msg;
+	if (it->finished) return "Finished its turn.";
+	if (is_question(it)) return "Has a question for you.";
+	return "Wants your permission to go on.";
 }
 
-// The height of rows a to b, not counting b.
-static int rows_height(int a, int b, int sel, int tall)
+// A command or a path is set in the mono font, after its chip; the rest is prose.
+static LCDFont *detail_font(const pager_item *it) { return it->tool[0] ? font.mono : font.small; }
+static int detail_indent(const pager_item *it) { return it->tool[0] ? chip_width(verb(it->tool)) + 5 : 0; }
+
+// A request that isn't all on its row, or isn't in a form we know, is read
+// before it's answered.
+bool needs_review(const pager_item *it)
 {
-	return (b - a) * ROW_H + (sel >= a && sel < b ? tall - ROW_H : 0);
+	return !it->tool[0] || it->cut || !fits_lines(font.mono, it->msg, DETAIL_W - detail_indent(it), 2);
+}
+
+static int row_height(const pager_item *it, bool selected)
+{
+	if (one_line(it)) return ANSWERED_H;
+	if (!selected) return ROW_H;
+	return 24 + PITCH * count_lines(detail_font(it), detail_of(it, true), DETAIL_W - detail_indent(it), 2) + 5;
+}
+
+static int rows_height(int a, int b, int sel)   // of rows a to b, not counting b
+{
+	int h = 0;
+	for (int i = a; i < b; i++) h += row_height(&app.pg->items[i], i == sel);
+	return h;
+}
+
+// How long an agent has waited, as "40s", "6m" or "2h", and how soon that
+// will read differently.
+static void waited(const pager_item *it, char out[12], uint32_t *changes_in)
+{
+	unsigned ms;
+	uint64_t since_2000 = pd->system->getSecondsSinceEpoch(&ms);
+	int64_t clock = (int64_t)(since_2000 + EPOCH_2000) * 1000 + ms - app.list.clock_ahead;
+	int64_t s = (clock - (int64_t)it->status_ms) / 1000;
+	if (s < 0) s = 0;
+	int64_t step = s < 60 ? 10 : s < 3600 ? 60 : 3600;   // seconds go up in tens, to draw less
+	if (s < 60) snprintf(out, 12, "%ds", (int)(s - s % 10));
+	else if (s < 3600) snprintf(out, 12, "%dm", (int)(s / 60));
+	else snprintf(out, 12, "%dh", (int)(s / 3600 > 999 ? 999 : s / 3600));
+	*changes_in = (uint32_t)(step - s % step) * 1000;
 }
 
 static void draw_row(const pager_item *it, int y, int h, bool selected, int right)
 {
-	bool solid = selected && !it->answered;   // answered: Ⓐ and Ⓑ do nothing, so an outline
+	bool solid = selected && !it->answered;
 	LCDColor c = solid ? kColorWhite : kColorBlack;
-	if (solid) pd->graphics->fillRoundRect(4, y, right - 4, h - 2, 6, kColorBlack);
-	else if (selected) pd->graphics->drawRoundRect(4, y, right - 4, h - 2, 6, 2, kColorBlack);
-	int t = selected ? 5 : 3;     // the card's top padding
-	icon_kind(it, 12, y + t + 3, c);
+	if (solid) pd->graphics->fillRoundRect(4, y, right - 4, h - 2, 7, kColorBlack);
+	else if (selected || sending(it)) pd->graphics->drawRoundRect(4, y, right - 4, h - 2, 7, 1, kColorBlack);
+	else pd->graphics->drawLine(8, y + h - 1, right - 4, y + h - 1, 1, GRAY);
 
-	int aw = width_of(font.tiny, it->address), tr = right - 10;
-	draw_text(font.tiny, it->address, tr - aw, y + t + 3, c);
-	draw_line(it->answered && !selected ? font.small : font.bold, item_name(it), TEXT_X, y + t, tr - aw - 10 - TEXT_X, c);
+	char side[16] = "";
+	uint32_t changes_in;
+	if (sending(it)) snprintf(side, sizeof side, "sending");
+	else if (it->answered) snprintf(side, sizeof side, "answered");
+	else if (selected && it->options) snprintf(side, sizeof side, "%d options", it->options);
+	else if (!is_auth(it)) { waited(it, side, &changes_in); redraw_in(changes_in); }
+	int tr = right - 10, sw = width_of(font.tiny, side);
+	draw_text(font.tiny, side, tr - sw, y + 5, c);
+	icon_kind(it, 12, y + 4, c);
+	draw_line(one_line(it) ? font.small : font.bold, pager_name(it), TEXT_X, y + 1, tr - sw - 10 - TEXT_X, c);
+	if (one_line(it)) return;
 
+	int x = TEXT_X + detail_indent(it), dy = y + 21;
+	if (it->tool[0]) draw_chip(verb(it->tool), TEXT_X, dy + 2, c);
 	// Roobert's baseline is 17 px down its cell; put the mono font's there too.
-	LCDFont *df = detail_font(it);
-	int dy = y + t + 20 + (df == font.mono ? 17 - MONO_ASCENT : 0);
-	if (selected) draw_para(df, item_detail(it), TEXT_X, dy, DETAIL_W, 3, c, kAlignTextLeft);
-	else draw_line(df, item_detail(it), TEXT_X, dy, tr - TEXT_X, c);
-	if (!selected) pd->graphics->drawLine(TEXT_X, y + h - 1, tr, y + h - 1, 1, GRAY);
+	if (it->tool[0]) dy += 17 - MONO_ASCENT;
+	const char *detail = detail_of(it, selected);
+	if (selected) draw_para(detail_font(it), detail, x, dy, TEXT_X + DETAIL_W - x, 2, c, kAlignTextLeft);
+	else draw_line(detail_font(it), detail, x, dy, tr - x, c);
+}
+
+static void draw_empty_list(void)
+{
+	bool none = app.pg->agents == 0;
+	icon_mug(W / 2, 54, kColorBlack);
+	draw_centred(font.big, none ? "No agents running" : "Nobody's waiting", W / 2, 112, kColorBlack);
+	char detail[96];
+	if (none) snprintf(detail, sizeof detail, "Start one in Herdr and it shows up here.");
+	else snprintf(detail, sizeof detail, "Watching %d agent%s. Any that need an answer show up here.",
+	              app.pg->agents, app.pg->agents == 1 ? "" : "s");
+	draw_para(font.small, detail, W / 2, 146, W - 40, 2, kColorBlack, kAlignTextCenter);
+	draw_footer((legend){0});
 }
 
 static void draw_list(void)
 {
 	pager *p = app.pg;
+	int waiting = 0;
+	for (int i = 0; i < p->count; i++) waiting += pager_needs_answer(&p->items[i]);
 	char label[32], pill[32];
 	snprintf(label, sizeof label, "%d agent%s", p->agents, p->agents == 1 ? "" : "s");
-	snprintf(pill, sizeof pill, "%d waiting", p->count);
-	draw_header("Chaperone", label, p->count ? pill : NULL);
-
-	if (p->count == 0) {
-		icon_mug(W / 2, 54, kColorBlack);
-		draw_centred(font.big, "Nobody's waiting", W / 2, 112, kColorBlack);
-		char detail[96];
-		if (p->agents == 0) snprintf(detail, sizeof detail, "No agents are running on the Mac right now.");
-		else snprintf(detail, sizeof detail, "Watching %d agent%s. Any that need an answer show up here.",
-		              p->agents, p->agents == 1 ? "" : "s");
-		draw_para(font.small, detail, W / 2, 146, W - 96, 2, kColorBlack, kAlignTextCenter);
-		draw_footer(NULL, 0);
-		return;
-	}
+	snprintf(pill, sizeof pill, "%d waiting", waiting);
+	draw_header("Chaperone", label, waiting ? pill : NULL, PILL_BLACK);
+	if (p->count == 0) { draw_empty_list(); return; }
 
 	int sel = find_item(app.list.selected);
 	if (sel < 0) sel = 0;
-	pager_item *it = &p->items[sel];
+	const pager_item *it = &p->items[sel];
 
-	// Scroll so the selected row, which is taller, fits; then fill the space below.
-	int area = LIST_BOTTOM - LIST_Y, tall = selected_height(it), *top = &app.list.top;
+	// Scroll so the selected row fits, then fill the space below.
+	int area = LIST_BOTTOM - LIST_Y, *top = &app.list.top;
 	if (*top > sel) *top = sel;
-	while (*top < sel && rows_height(*top, sel + 1, sel, tall) > area) ++*top;
-	while (*top > 0 && rows_height(*top - 1, p->count, sel, tall) <= area) --*top;
-	bool scrolls = rows_height(0, p->count, sel, tall) > area;
+	while (*top < sel && rows_height(*top, sel + 1, sel) > area) ++*top;
+	while (*top > 0 && rows_height(*top - 1, p->count, sel) <= area) --*top;
+	int all = rows_height(0, p->count, sel);
+	bool scrolls = all > area;
 
 	pd->graphics->setClipRect(0, LIST_Y, W, area);
 	int y = LIST_Y + 2;
 	for (int i = *top; i < p->count && y < LIST_BOTTOM; i++) {
-		int h = i == sel ? tall : ROW_H;
-		draw_row(&p->items[i], y, h, i == sel, scrolls ? W - 12 : W - 4);
+		int h = row_height(&p->items[i], i == sel);
+		draw_row(&p->items[i], y, h, i == sel, scrolls ? W - 8 : W - 4);
 		y += h;
 	}
 	pd->graphics->clearClipRect();
-	if (scrolls) scroll_bar(LIST_Y + 4, area - 8, (area - 8) * 3 / (p->count + 2), sel, p->count - 1, kColorBlack);
+	if (scrolls) scroll_bar(W - 4, LIST_Y + 2, area - 4, (area - 4) * area / all, sel, p->count - 1, kColorBlack);
 
-	if (it->answered) {
-		hint h[] = { {'V', "Move"}, {'R', "Read screen"} };
-		draw_footer(h, 2);
-	} else if (it->finished) {
-		hint h[] = { {'A', "Read and reply"}, {'V', "Move"} };
-		draw_footer(h, 2);
-	} else if (is_question(it)) {
-		hint h[] = { {'A', "See options"}, {'B', "Dismiss"}, {'V', "Move"} };
-		draw_footer(h, 3);
-	} else {
-		hint h[] = { {'A', "Approve"}, {'B', "Deny"}, {'R', "Read screen"} };
-		draw_footer(h, 3);
+	legend l = { .arrow = 'R', .arrow_does = "Screen" };
+	if (it->answered || is_auth(it)) l.text = "Nothing to answer here";
+	else if (it->finished) l.a = "Reply";
+	else if (is_question(it)) { l.a = "Options"; l.b = "Dismiss"; }
+	else { l.a = needs_review(it) ? "Review" : "Approve"; l.b = "Deny"; }
+	draw_footer(l);
+}
+
+// ---------------------------------------------------------------- connecting
+
+static int current_step(void)
+{
+	switch (app.phase) {
+	case DOWN:    return app.link.failed;
+	case OPENING: return STEP_FIND;
+	case RUNNING: return app.ssh->state < SSH_OPEN ? STEP_SIGN_IN : STEP_HERDR;
+	default:      return STEP_NETWORK;
 	}
 }
 
-// ---------------------------------------------------------------- setup
-
-#define FORM_W   (KB_X - 2 * MARGIN)
-#define FIELD_Y(i) (32 + (i) * 46)
-#define BUTTON_Y   (FIELD_Y(F_CONNECT) + 2)
-
-#define CARET_MS 500
-
-static bool caret_on(void)
+// Four steps, ticked off as they're done. One that failed says why, and when
+// it'll be tried again.
+static void draw_checklist(void)
 {
-#ifdef DEMO
-	return true;   // so frame dumps always catch it
-#endif
-	redraw_in(CARET_MS - now() % CARET_MS);
-	return (now() / CARET_MS) % 2 == 0;
-}
+	bool down = app.phase == DOWN;
+	int at = current_step();
+	draw_header("Chaperone", down ? "Offline" : "Connecting", NULL, PILL_BLACK);
 
-#define MAX_DOTS ((FORM_W - 24) / 10)
+	char find[160], found[160];
+	snprintf(find, sizeof find, "Find %s", app.cfg.host);
+	snprintf(found, sizeof found, "Found %s", app.cfg.host);
+	const char *pending[] = { "Allow network access", find, "Sign in", "Find Herdr" };
+	const char *active[] = { app.phase == ASKING ? "Waiting for network permission…" : "Starting…", "Looking for your Mac…",
+	                         "Signing in…", "Finding Herdr…" };
+	const char *done[] = { "Network allowed", found, "Signed in", "" };
+	const char *under = down ? app.message
+	                  : app.phase == ASKING ? "Chaperone needs it to reach your Mac."
+	                  : app.link.pairing && at == STEP_SIGN_IN ? "Adding this Playdate's key. Password used once." : NULL;
 
-static void draw_dots(int n, int x, int y, LCDColor c)
-{
-	for (int i = 0; i < n; i++) pd->graphics->fillEllipse(x + i * 10, y, 7, 7, 0, 360, c);
-}
-
-// First-time setup: three fields and a button, all left of x = 222 so the
-// keyboard, which slides in from the right, never covers them.
-static void draw_setup(void)
-{
-	draw_header("Chaperone", app.form.keyboard ? NULL : "Set up", NULL);
-	static const char *labels[] = { "Mac address", "User name on the Mac", "Mac password" };
-	const char *values[] = { app.form.host, app.form.user, app.form.password };
-
-	for (int i = 0; i < F_CONNECT; i++) {
-		int y = FIELD_Y(i), by = y + 15;
-		bool editing = app.form.editing && app.form.edit_field == i;
-		bool focused = !app.form.editing && app.form.field == i;
-		const char *v = editing ? app.form.draft : values[i];
-		draw_text(font.tiny, labels[i], MARGIN, y, kColorBlack);
-		LCDColor c = focused ? kColorWhite : kColorBlack;
-		if (focused) pd->graphics->fillRoundRect(MARGIN, by, FORM_W, 26, 4, kColorBlack);
-		else pd->graphics->drawRoundRect(MARGIN, by, FORM_W, 26, 4, editing ? 2 : 1, kColorBlack);
-
-		int tx = MARGIN + 8, end = tx;
-		if (i == F_PASSWORD && v[0]) {
-			int n = (int)strlen(v);
-			if (n > MAX_DOTS) n = MAX_DOTS;
-			draw_dots(n, tx, by + 10, c);
-			end = tx + n * 10;
-		} else if (v[0]) {
-			end = tx + (editing ? draw_line_end(font.small, v, tx, by + 3, FORM_W - 22, c)
-			                    : draw_line(font.small, v, tx, by + 3, FORM_W - 16, c));
-		} else if (focused) {
-			draw_text(font.small, "Press Ⓐ to type", tx, by + 3, kColorWhite);
+	enum { X = 36, WIDE = W - X - 46 };
+	int lines = !under ? 0 : down ? count_lines(font.small, under, WIDE, 3) : 1;
+	int extra = down ? lines * PITCH + (app.link.retry_wait ? 18 : 0) : lines * 15;
+	int y = HEAD_H + (FOOT_Y - HEAD_H - STEP_COUNT * 28 - extra) / 2 + 3;
+	for (int i = 0; i < STEP_COUNT; i++) {
+		if (i < at) {
+			icon_tick(X, y + 2, kColorBlack);
+			draw_line(font.small, done[i], X + 24, y, WIDE, kColorBlack);
+		} else if (i > at) {
+			pd->graphics->drawEllipse(X + 2, y + 4, 12, 12, 2, 0, 360, GRAY);
+			draw_line(font.small, pending[i], X + 24, y, WIDE, kColorBlack);
+		} else if (down) {
+			icon_cross(X, y + 2, kColorBlack);
+			draw_line(font.bold, app.headline, X + 24, y, WIDE, kColorBlack);
+			draw_para(font.small, under, X + 24, y + PITCH + 1, WIDE, 3, kColorBlack, kAlignTextLeft);
+			y += lines * PITCH;
+			if (app.link.retry_wait) {
+				int left = past(app.link.retry_at) ? 0 : (int)(app.link.retry_at - now()), wait = (int)app.link.retry_wait;
+				char again[40];
+				snprintf(again, sizeof again, "Trying again in %d s", (left + 999) / 1000);
+				draw_progress(X + 24, y + PITCH + 8, 90, wait - left, wait);
+				draw_text(font.tiny, again, X + 24 + 98, y + PITCH + 4, kColorBlack);
+				redraw_in(left % 1000 + 1);
+				y += 18;
+			}
+		} else {
+			spinner(X + 8, y + 10, 7);
+			draw_line(font.bold, active[i], X + 24, y, WIDE, kColorBlack);
+			if (under) { draw_text(font.tiny, under, X + 24, y + PITCH + 1, kColorBlack); y += 15; }
 		}
-		if (editing && caret_on()) pd->graphics->fillRect(end + 1, by + 4, 2, 18, kColorBlack);
+		y += 28;
 	}
-
-	bool on = !app.form.editing && app.form.field == F_CONNECT;
-	if (on) pd->graphics->fillRoundRect(MARGIN, BUTTON_Y, FORM_W, 28, 14, kColorBlack);
-	else pd->graphics->drawRoundRect(MARGIN, BUTTON_Y, FORM_W, 28, 14, 2, kColorBlack);
-	draw_centred(font.bold, "Connect", MARGIN + FORM_W / 2, BUTTON_Y + 4, on ? kColorWhite : kColorBlack);
-
-	if (app.form.keyboard || app.form.editing) {   // a short reminder under the form; the help is behind the keyboard
-		static const char *short_hints[] = {
-			"Like 192.168.1.20",
-			"Find it with whoami",
-			"Used once, never saved",
-		};
-		int f = app.form.editing ? app.form.edit_field : app.form.field;
-		if (f < F_CONNECT) draw_para(font.small, short_hints[f], MARGIN, BUTTON_Y + 36, FORM_W, 1, kColorBlack, kAlignTextLeft);
-		return;
-	}
-
-	static const char *hints[] = {
-		"Your Mac's IP address, from System Settings > Wi-Fi > Details.\n\nTurn on Remote Login in General > Sharing.",
-		"Your short user name on the Mac.\n\nTo check, run whoami in Terminal.",
-		"Used once, to add this Playdate's own key to the Mac.\n\nIt isn't saved here.",
-		"Next you'll check the Mac's fingerprint.\n\nYour password is sent only after that.",
-	};
-	int px = KB_X + 6, pw = W - MARGIN - px;
-	if (app.form.error[0]) {
-		int ey = FIELD_Y(0);
-		pd->graphics->fillRoundRect(px, ey, pw, BUTTON_Y + 28 - ey, 6, kColorBlack);
-		pd->graphics->fillTriangle(px + 19, ey + 8, px + 30, ey + 27, px + 8, ey + 27, kColorWhite);
-		pd->graphics->fillRect(px + 18, ey + 14, 3, 7, kColorBlack);
-		pd->graphics->fillRect(px + 18, ey + 23, 3, 2, kColorBlack);
-		draw_para(font.bold, app.form.error, px + 10, ey + 36, pw - 20, 6, kColorWhite, kAlignTextLeft);
-	} else {
-		pd->graphics->fillRect(KB_X - 1, FIELD_Y(0), 2, BUTTON_Y + 28 - FIELD_Y(0), GRAY);
-		draw_para(font.small, hints[app.form.field], px + 4, FIELD_Y(0) - 2, pw - 4, 9, kColorBlack, kAlignTextLeft);
-	}
-	hint edit[] = { {'A', "Edit"}, {'V', "Move"} }, go[] = { {'A', "Connect"}, {'V', "Move"} };
-	draw_footer(app.form.field == F_CONNECT ? go : edit, 2);
+	if (!down) draw_footer((legend){ .b = "Cancel" });
+	else draw_footer((legend){ .a = app.link.retry_wait ? "Try now" : "Try again", .b = "Change Mac" });
 }
 
-// ---------------------------------------------------------------- fingerprint
-
-// The host key check. The fingerprint is drawn in a monospaced face at
-// twice its size, so I, l and 1, and O and 0, can't be mistaken.
-static void draw_big_mono(const char *s, size_t cps, int x, int y)
+// Something only a restart or new setup can fix.
+static void draw_stopped(void)
 {
-	static LCDBitmap *line;
-	if (!line) line = pd->graphics->newBitmap(8 * 24, 16, kColorClear);
-	if (!line) { draw_cps(font.fp, s, cps, x, y, kColorBlack); return; }
-	pd->graphics->clearBitmap(line, kColorClear);
-	pd->graphics->pushContext(line);
-	draw_cps(font.fp, s, cps, 0, 0, kColorBlack);
-	pd->graphics->popContext();
-	pd->graphics->drawScaledBitmap(line, x, y, 2.0f, 2.0f);
-}
-
-static void draw_fingerprint(void)
-{
-	char fp[52];
-	ssh_fingerprint(app.ssh, fp);
-	draw_header("Is this your Mac?", app.cfg.host, NULL);
-
-	int bx = MARGIN, by = 32, bw = W - 2 * MARGIN, bh = 80;
-	pd->graphics->drawRoundRect(bx, by, bw, bh, 6, 2, kColorBlack);
-	pd->graphics->fillRect(bx + 12, by - 2, width_of(font.tiny, "SHA256:") + 8, 4, kColorWhite);
-	draw_text(font.tiny, "SHA256:", bx + 16, by - 7, kColorBlack);
-	const char *hash = fp + 7;      // after "SHA256:"
-	size_t n = codepoints(hash), first = (n + 1) / 2;
-	int lx = bx + (bw - (int)first * 16) / 2;
-	draw_big_mono(hash, first, lx, by + 12);
-	draw_big_mono(hash + byte_at(hash, first), n - first, lx, by + 42);
-
-	draw_text(font.small, "On the Mac, run this in Terminal and compare:", MARGIN, 118, kColorBlack);
-	draw_text(font.fp, "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub", MARGIN, 140, kColorBlack);
-	draw_para(font.bold, "Your password is sent only if you press Ⓐ. If anything differs, press Ⓑ.",
-	          MARGIN, 164, W - 2 * MARGIN, 2, kColorBlack, kAlignTextLeft);
-	hint h[] = { {'A', "It matches, send password"}, {'B', "Cancel"} };
-	draw_footer(h, 2);
-}
-
-// ---------------------------------------------------------------- what's going on
-
-static const char WHY_NETWORK[] = "Chaperone needs it to reach your Mac.";
-
-// Not connected: why, and how long until the next try.
-static void draw_down(void)
-{
-	draw_header("Chaperone", "Offline", NULL);
-	int by = draw_status('o', "Not connected", app.message, 34) + 12;
-	int wait = (int)app.link.retry_wait, left = past(app.link.retry_at) ? 0 : (int)(app.link.retry_at - now());
-	int bw = 120, bx = (W - bw) / 2;
-	pd->graphics->drawRoundRect(bx, by, bw, 8, 4, 1, kColorBlack);
-	pd->graphics->fillRoundRect(bx, by, bw - bw * left / wait, 8, 4, kColorBlack);
-	char again[48];
-	snprintf(again, sizeof again, "Trying again in %d s. Ⓐ tries now.", (left + 999) / 1000);
-	draw_centred(font.small, again, W / 2, by + 11, kColorBlack);
-	redraw_in(200);
-}
-
-static void draw_pairing(void)
-{
-	draw_header("Chaperone", "Setting up", NULL);
-	if (app.phase == RUNNING && app.ssh->state >= SSH_AUTH)
-		draw_status('s', "Adding this Playdate's key…", "Logging in with your password, once.", 0);
-	else if (app.phase == ASKING)
-		draw_status('w', app.message, WHY_NETWORK, 0);
-	else
-		draw_status('s', app.message, NULL, 0);
+	draw_header("Chaperone", "Stopped", NULL, PILL_BLACK);
+	icon_alert(W / 2, 62, kColorBlack);
+	draw_centred(font.big, "Chaperone stopped", W / 2, 114, kColorBlack);
+	draw_para(font.small, app.message, W / 2, 146, W - 72, 3, kColorBlack, kAlignTextCenter);
 }
 
 void draw_screen(void)
 {
 	pd->graphics->clear(kColorWhite);
 	pd->graphics->setDrawMode(kDrawModeCopy);
-	if (app.phase == SETUP) {
-		draw_setup();
-	} else if (app.phase == BROKEN) {
-		draw_header("Chaperone", "Stopped", NULL);
-		draw_status('!', "Chaperone stopped", app.message, 0);
-	} else if (list_ready()) {
-		if (app.peek.open) peek_draw(); else draw_list();
-	} else if (app.link.pairing) {
-		if (app.phase == RUNNING && app.ssh->state == SSH_HOSTKEY) draw_fingerprint(); else draw_pairing();
-	} else if (app.phase == DOWN) {
-		draw_down();
-	} else if (app.phase == ASKING) {
-		draw_header("Chaperone", "Permission", NULL);
-		draw_status('w', app.message, WHY_NETWORK, 0);
-	} else {
-		draw_header("Chaperone", "Connecting", NULL);
-		draw_status('s', app.message, NULL, 0);
+	if (app.phase == SETUP) draw_setup();
+	else if (app.phase == BROKEN) draw_stopped();
+	else if (list_ready()) { if (app.peek.open) peek_draw(); else draw_list(); }
+	else if (app.phase == RUNNING && app.ssh->state == SSH_HOSTKEY) draw_fingerprint();
+	else draw_checklist();
+}
+
+// The menu covers the right half.
+LCDBitmap *draw_menu_image(void)
+{
+	static LCDBitmap *image;
+	if (!image) image = pd->graphics->newBitmap(W, H, kColorWhite);
+	if (!image) return NULL;
+	pd->graphics->pushContext(image);
+	pd->graphics->clear(kColorWhite);
+	draw_text(font.big, "Chaperone", 12, 10, kColorBlack);
+	static const struct { char key; const char *does; } keys[] = {
+		{ 'A', "Yes, do it" }, { 'B', "No, undo" }, { 'R', "Open" }, { 'L', "Back" }, { 'C', "Scroll" },
+	};
+	for (int i = 0; i < 5; i++) {
+		key_mark(keys[i].key, 12 + (keys[i].key == 'R' || keys[i].key == 'L' ? 4 : 0), 49 + i * 28, kColorBlack);
+		draw_text(font.small, keys[i].does, 36, 47 + i * 28, kColorBlack);
 	}
+	char about[200];
+	if (list_ready()) snprintf(about, sizeof about, "%s • %d agent%s", app.cfg.host, app.pg->agents, app.pg->agents == 1 ? "" : "s");
+	else snprintf(about, sizeof about, "%s", app.cfg.host);
+	draw_line(font.tiny, about, 12, 194, 180, kColorBlack);
+	pd->graphics->popContext();
+	return image;
 }

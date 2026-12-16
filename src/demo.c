@@ -60,7 +60,7 @@ static const char demo_question_screen[] =
 	"  2. A fixed 5 second interval\n"
 	"     Simple and predictable.\n"
 	"  3. No retries: fail fast and let the caller decide\n"
-	"  4. Type something.\n"
+	"  4. Type something\n"
 	"────────────────────────────────────────────────────────────\n"
 	"  5. Chat about this\n"
 	"\n"
@@ -102,16 +102,18 @@ static void demo_reset(void)
 	app.link.pairing = false;
 	app.form.editing = false;
 	app.form.field = F_HOST;
-	app.form.error[0] = 0;
+	app.form.error[0] = app.form.error_title[0] = 0;
+	app.form.intro = app.form.dial.open = app.form.can_cancel = false;
 	app.form.host[0] = app.form.user[0] = app.form.password[0] = app.form.draft[0] = 0;
-	app.message[0] = 0;
+	app.message[0] = app.headline[0] = 0;
 	app.peek.open = false;
 	peek_forget_layout();
 	app.peek.read_serial = -1;
 	app.list.top = 0;
 	app.list.selected[0] = 0;
 	app.link.pager_started = false;
-	app.link.retry_at = now() + 5000;
+	app.link.failed = STEP_FIND;
+	app.link.retry_at = now() + 3400;
 	app.link.retry_wait = 5000;
 	pager_init(app.pg, NULL, NULL);
 	app.note_serial = 0;   // so each toast gets its full time
@@ -128,7 +130,8 @@ static void demo_filled(void)
 	snprintf(app.form.password, sizeof app.form.password, "correct-horse");
 }
 
-static void demo_item(const char *address, const char *title, const char *kind, const char *msg, bool answered)
+// waited: in seconds. msg is as herdr sends it.
+static pager_item *demo_item(const char *address, const char *title, const char *kind, const char *msg, int waited)
 {
 	pager_item *it = &app.pg->items[app.pg->count++];
 	memset(it, 0, sizeof *it);
@@ -136,8 +139,9 @@ static void demo_item(const char *address, const char *title, const char *kind, 
 	snprintf(it->title, sizeof it->title, "%s", title);
 	snprintf(it->app, sizeof it->app, "claude-code");
 	snprintf(it->kind, sizeof it->kind, "%s", kind);
-	snprintf(it->msg, sizeof it->msg, "%s", msg);
-	it->answered = answered;
+	pager_read_msg(it, msg, "/Users/jdoe/shop");
+	it->status_ms = ((uint64_t)pd->system->getSecondsSinceEpoch(NULL) + EPOCH_2000 - (uint64_t)waited) * 1000;
+	return it;
 }
 
 static void demo_running(int agents)
@@ -151,19 +155,26 @@ static void demo_running(int agents)
 static void demo_many(void)
 {
 	demo_running(7);
-	demo_item("t1s", "✳ fix-login-bug", "permission", "Bash command: npm test -- auth/login.spec.ts", false);
-	demo_item("t2", "refactor-payments-module-for-the-new-billing-api", "question",
-	          "Which retry strategy should the payment client use? 1. Exponential backoff with jitter "
-	          "2. A fixed 5 second interval 3. No retries: fail fast and let the caller decide", false);
-	demo_item("t3", "update-readme", "permission", "Edit file: README.md", true);
-	demo_item("t4s", "migrate-db", "auth", "", false);
 	demo_item("t5", "add-dark-mode-toggle-to-the-settings-page", "permission",
-	          "Write file: src/settings/ThemeToggle.tsx", false);
+	          "approve Write: /Users/jdoe/shop/src/settings/ThemeToggle.tsx", 400);
+	demo_item("t1", "fix-login-bug", "permission", "approve Bash: npm test -- auth/login.spec.ts", 130);
+	demo_item("t2", "refactor-payments-module-for-the-new-billing-api", "question",
+	          "answer: Which retry strategy should the payment client use? (Exponential backoff with jitter · "
+	          "A fixed 5 second interval · No retries)", 70);
 	demo_item("t6", "bump-deps", "permission",
-	          "Bash command: npm install --save-dev typescript@latest eslint@latest prettier@latest vitest@latest", false);
-	demo_item("t7", "add-dark-mode-toggle", "", "", false);
-	app.pg->items[app.pg->count - 1].finished = true;
-	app.pg->items[app.pg->count - 1].turn = 3;
+	          "approve Bash: npm install --save-dev typescript@latest eslint@latest prettier@latest vitest@latest "
+	          "@types/node@latest && npm test", 40);
+	demo_item("t4", "migrate-db", "auth", "", 900);
+	pager_item *it = demo_item("t7", "add-search-filters", "", "", 300);
+	it->finished = true;
+	it->turn = 3;
+	demo_item("t3", "update-readme", "permission", "approve Update: /Users/jdoe/shop/README.md", 500)->answered = true;
+}
+
+static void demo_select(const char *address)
+{
+	demo_many();
+	snprintf(app.list.selected, sizeof app.list.selected, "%s", address);
 }
 
 static void demo_note(pager_note_kind kind, const char *text)
@@ -176,7 +187,10 @@ static void demo_note(pager_note_kind kind, const char *text)
 static void demo_peek_of(const char *of, const char *screen, int top)
 {
 	demo_many();
+	const pager_item *it = find_item(of) >= 0 ? &app.pg->items[find_item(of)] : NULL;
 	app.peek.open = true;
+	snprintf(app.peek.name, sizeof app.peek.name, "%s", it ? pager_name(it) : "fix-login-bug");
+	app.peek.status_ms = it ? it->status_ms : 0;
 	app.peek.finished = !strcmp(of, "t7");
 	snprintf(app.peek.of, sizeof app.peek.of, "%s", of);
 	snprintf(app.pg->screen, sizeof app.pg->screen, "%s", screen);
@@ -186,7 +200,7 @@ static void demo_peek_of(const char *of, const char *screen, int top)
 	app.peek.top = top;
 }
 
-static void demo_peek(int top, bool gone) { demo_peek_of(gone ? "t9" : "t1s", demo_screen, top); }
+static void demo_peek(int top, bool gone) { demo_peek_of(gone ? "t9" : "t1", demo_screen, top); }
 
 // ---- launcher art, drawn with the app's own pieces
 
@@ -242,18 +256,20 @@ static void s_setup_user(void) { snprintf(app.form.host, sizeof app.form.host, "
 static void s_setup_filled(void) { demo_filled(); app.form.field = F_CONNECT; }
 static void s_setup_error(void)
 {
-	snprintf(app.form.host, sizeof app.form.host, "192.168.1.20");
-	snprintf(app.form.user, sizeof app.form.user, "jdoe");
-	app.form.field = F_PASSWORD;
-	snprintf(app.form.error, sizeof app.form.error, "Fill in all three first.");
-}
-static void s_setup_cancelled(void)
-{
 	demo_filled();
-	app.form.password[0] = 0;
-	app.form.field = F_PASSWORD;
-	snprintf(app.form.error, sizeof app.form.error, "The Mac stopped waiting (it allows 2 minutes). Try again.");
+	app.form.field = F_CONNECT;
+	snprintf(app.form.error_title, sizeof app.form.error_title, "Timed out");
+	snprintf(app.form.error, sizeof app.form.error, "Your Mac waits 2 minutes for the check.");
 }
+static void s_intro(void) { app.form.intro = true; }
+static void s_dial(void)
+{
+	app.form.dial.open = true;
+	app.form.dial.part = 3;
+	const int v[4] = { 192, 168, 1, 20 };
+	memcpy(app.form.dial.value, v, sizeof v);
+}
+static void s_dial_part(void) { s_dial(); app.form.dial.part = 1; }
 static void s_kb(int f, const char *draft)
 {
 	demo_filled();
@@ -276,72 +292,77 @@ static void s_fingerprint(void)
 	app.ssh->state = SSH_HOSTKEY;
 	for (int i = 0; i < 32; i++) app.ssh->server_key_hash[i] = (uint8_t)(i * 73 + 41);
 }
-static void s_asking(void)
-{
-	app.phase = ASKING;
-	snprintf(app.message, sizeof app.message, "%s", "Waiting for network permission…");
-}
-static void s_connecting(void)
-{
-	app.phase = OPENING;
-	app.link.pairing = true;
-	snprintf(app.message, sizeof app.message, "Connecting to %s…", app.cfg.host);
-}
+static void s_asking(void) { app.phase = ASKING; }
+static void s_connecting(void) { app.phase = OPENING; }
 static void s_installing(void)
 {
 	app.phase = RUNNING;
 	app.link.pairing = true;
 	app.ssh->state = SSH_AUTH;
 }
-static void s_starting(void)
-{
-	app.phase = STARTING;
-	snprintf(app.message, sizeof app.message, "Starting…");
-}
-static void s_talking(void)
-{
-	app.phase = RUNNING;
-	snprintf(app.message, sizeof app.message, "Talking to %s…", app.cfg.host);
-}
+static void s_talking(void) { app.phase = RUNNING; app.ssh->state = SSH_OPEN; }
 static void s_offline(void)
 {
 	app.phase = DOWN;
-	app.link.retry_at = now() + 3400;
-	snprintf(app.message, sizeof app.message, "Couldn't reach %s: timed out.", app.cfg.host);
+	snprintf(app.headline, sizeof app.headline, "Can't find %s", app.cfg.host);
+	snprintf(app.message, sizeof app.message, "Timed out. Is the Mac awake?");
+}
+static void s_refused(void)
+{
+	app.phase = DOWN;
+	app.link.failed = STEP_NETWORK;
+	app.link.retry_wait = 0;
+	snprintf(app.headline, sizeof app.headline, "Network access is off");
+	snprintf(app.message, sizeof app.message, "Allow Chaperone in Settings > Permissions.");
+}
+static void s_signin_failed(void)
+{
+	app.phase = DOWN;
+	app.link.failed = STEP_SIGN_IN;
+	snprintf(app.headline, sizeof app.headline, "Couldn't sign in");
+	snprintf(app.message, sizeof app.message, "The Mac didn't accept this Playdate's key. Choose Change Mac to set it up again.");
 }
 static void s_broken(void)
 {
 	app.phase = BROKEN;
-	snprintf(app.message, sizeof app.message, "%s",
-	         "Network access is turned off for this app. Allow it in Settings > Permissions.");
+	snprintf(app.message, sizeof app.message, "Couldn't save rng.seed, so it isn't safe to connect.");
 }
 static void s_empty(void) { demo_running(4); }
 static void s_none(void) { demo_running(0); }
 static void s_one(void)
 {
 	demo_running(3);
-	demo_item("t1s", "✳ fix-login-bug", "permission", "Bash command: npm test -- auth/login.spec.ts", false);
+	demo_item("t1", "fix-login-bug", "permission", "approve Bash: npm test -- auth/login.spec.ts", 40);
+}
+static void s_trust(void)
+{
+	demo_running(3);
+	demo_item("t8", "new-project", "permission", "trust this folder", 20);
 }
 static void s_many(void) { demo_many(); }
-static void s_question(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t2"); }
-static void s_answered(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t3"); }
-static void s_auth(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t4s"); }
-static void s_scrolled(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t6"); }
-static void s_toast(void)
+static void s_permission(void) { demo_select("t1"); }
+static void s_question(void) { demo_select("t2"); }
+static void s_review(void) { demo_select("t6"); }
+static void s_auth(void) { demo_select("t4"); }
+static void s_finished(void) { demo_select("t7"); }
+static void s_answered(void) { demo_select("t3"); }
+
+// An answer to address, as it looks left ms before it's sent.
+static void demo_held(const char *address, pager_note_kind kind, const char *note, int left)
 {
-	demo_many();
-	app.pg->items[0].answered = true;
-	demo_note(NOTE_YES, "Approving: fix-login-bug");
+	demo_select(address);
+	app.pg->items[find_item(address)].answered = true;
+	app.pg->held.on = true;
+	app.pg->held.until = now() + (uint32_t)left;
+	snprintf(app.pg->held.to, sizeof app.pg->held.to, "%s", address);
+	demo_note(kind, note);
 }
-static void s_toast_deny(void)
-{
-	demo_many();
-	snprintf(app.list.selected, sizeof app.list.selected, "t5");
-	app.pg->items[4].answered = true;
-	demo_note(NOTE_NO, "Denying: add-dark-mode-toggle-to-the-settings-page");
-}
-static void s_toast_bad(void) { demo_many(); demo_note(NOTE_BAD, "Not sent: no terminal t1s"); }
+static void s_toast(void) { demo_held("t1", NOTE_YES, "Approving fix-login-bug", 1600); }
+static void s_toast_deny(void) { demo_held("t5", NOTE_NO, "Denying add-dark-mode-toggle-to-the-settings-page", 1200); }
+static void s_toast_bad(void) { demo_select("t1"); demo_note(NOTE_BAD, "Not sent. fix-login-bug has gone."); }
 static void s_peek_loading(void) { demo_peek(-1, false); app.pg->screen_serial = app.peek.serial; }
+static void s_peek_auth(void) { demo_peek_of("t4", demo_suggest_screen, -1); }
+static void s_peek_plain(void) { demo_peek_of("t1", "Rename the config file?\n\nPress Enter to allow it, or Esc to refuse.\n", -1); }
 static void s_peek_bottom(void) { demo_peek(-1, false); }
 static void s_peek_top(void) { demo_peek(0, false); }
 static void s_peek_question(void) { demo_peek_of("t2", demo_question_screen, -1); }
@@ -352,60 +373,68 @@ static void s_peek_question_moved(void)
 	app.peek.read_serial = app.pg->screen_serial;
 	app.peek.pick = 2;
 }
-static void s_finished(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t7"); }
 static void s_peek_finished(void) { demo_peek_of("t7", demo_finished_screen, -1); }
 static void s_peek_finished_top(void) { demo_peek_of("t7", demo_finished_screen, 0); }
 static void s_peek_suggestion(void) { demo_peek_of("t7", demo_suggest_screen, -1); }
-static void s_toast_send(void)
+static void s_peek_suggestion_picked(void)
 {
-	demo_many();
-	snprintf(app.list.selected, sizeof app.list.selected, "t7");
-	app.pg->items[6].answered = true;
-	demo_note(NOTE_YES, "Sending: commit it and open the pull request");
+	demo_peek_of("t7", demo_suggest_screen, -1);
+	peek_follow();
+	app.peek.pick = 2;
 }
-static void s_toast_yes(void)
+static void s_peek_typing(void)
 {
-	demo_many();
-	snprintf(app.list.selected, sizeof app.list.selected, "t7");
-	app.pg->items[6].answered = true;
-	demo_note(NOTE_YES, "Saying yes: add-dark-mode-toggle");
+	demo_peek_of("t7", demo_suggest_screen, -1);
+	peek_follow();
+	demo_keyboard = app.form.editing = true;
+	app.form.edit_field = F_REPLY;
+	snprintf(app.form.draft, sizeof app.form.draft, "yes, but squash it fi");
 }
+static void s_toast_send(void) { demo_held("t7", NOTE_YES, "Sending: commit it and open the pull request", 1800); }
+static void s_toast_yes(void) { demo_held("t7", NOTE_YES, "Saying yes: add-search-filters", 600); }
 static void s_peek_gone(void) { demo_peek(-1, true); }
+static void s_menu(void) { demo_running(7); }
 static void s_card(void) { }
 static void s_icon(void) { }
 static void s_launch(void) { }
 
 static const struct { const char *name; void (*set)(void); } demo_steps[] = {
+	{ "before-you-start", s_intro },
 	{ "setup-empty", s_setup_empty },
 	{ "setup-user", s_setup_user },
 	{ "setup-filled", s_setup_filled },
 	{ "setup-error", s_setup_error },
-	{ "setup-error-long", s_setup_cancelled },
+	{ "address-dial", s_dial },
+	{ "address-dial-part", s_dial_part },
 	{ "keyboard-host", s_kb_host },
 	{ "keyboard-host-long", s_kb_host_long },
 	{ "keyboard-user", s_kb_user },
 	{ "keyboard-password", s_kb_password },
 	{ "fingerprint", s_fingerprint },
-	{ "status-permission", s_asking },
-	{ "status-connecting", s_connecting },
-	{ "status-installing-key", s_installing },
-	{ "status-starting", s_starting },
-	{ "status-talking", s_talking },
-	{ "status-offline", s_offline },
-	{ "status-stopped", s_broken },
+	{ "checklist-permission", s_asking },
+	{ "checklist-connecting", s_connecting },
+	{ "checklist-adding-key", s_installing },
+	{ "checklist-herdr", s_talking },
+	{ "checklist-failed", s_offline },
+	{ "checklist-refused", s_refused },
+	{ "checklist-signin-failed", s_signin_failed },
+	{ "stopped", s_broken },
 	{ "list-empty", s_empty },
 	{ "list-no-agents", s_none },
 	{ "list-one", s_one },
+	{ "list-trust", s_trust },
 	{ "list-many", s_many },
+	{ "list-permission", s_permission },
 	{ "list-question", s_question },
-	{ "list-answered", s_answered },
+	{ "list-review", s_review },
 	{ "list-auth", s_auth },
-	{ "list-scrolled", s_scrolled },
 	{ "list-finished", s_finished },
+	{ "list-answered", s_answered },
 	{ "toast-approve", s_toast },
 	{ "toast-deny", s_toast_deny },
 	{ "toast-not-sent", s_toast_bad },
 	{ "toast-yes", s_toast_yes },
+	{ "toast-send", s_toast_send },
 	{ "peek-loading", s_peek_loading },
 	{ "peek-bottom", s_peek_bottom },
 	{ "peek-top", s_peek_top },
@@ -414,8 +443,12 @@ static const struct { const char *name; void (*set)(void); } demo_steps[] = {
 	{ "peek-finished", s_peek_finished },
 	{ "peek-finished-top", s_peek_finished_top },
 	{ "peek-suggestion", s_peek_suggestion },
-	{ "toast-send", s_toast_send },
+	{ "peek-suggestion-picked", s_peek_suggestion_picked },
+	{ "peek-typing", s_peek_typing },
+	{ "peek-no-options", s_peek_plain },
+	{ "peek-auth", s_peek_auth },
 	{ "peek-moved-on", s_peek_gone },
+	{ "menu-image", s_menu },
 	{ "launcher-card", s_card },
 	{ "launcher-icon", s_icon },
 	{ "launcher-launch", s_launch },
@@ -451,12 +484,23 @@ void demo_update(void)
 	app.form.keyboard = demo_keyboard;
 
 	const char *name = demo_steps[demo_step].name;
+#ifdef FRAME_DUMP
+	// Frame 6: the screen as it is after frame 5, with what Lua drew on top.
+	char file[64];
+	demo_frames++;
+	if (demo_frames == 6) {
+		snprintf(file, sizeof file, "demo-%02d-%s.pbm", demo_step + 1, name);
+		dump_frame(file);
+	}
+#endif
 	if (!strcmp(name, "launcher-card")) {
 		pd->graphics->clear(kColorBlack);
 		demo_card(25, 43);
 	} else if (!strcmp(name, "launcher-icon")) {
 		pd->graphics->clear(kColorWhite);
 		icon_mark(0, 0, 2, kColorBlack);
+	} else if (!strcmp(name, "menu-image")) {
+		pd->graphics->drawBitmap(draw_menu_image(), 0, 0, kBitmapUnflipped);
 	} else if (!strcmp(name, "launcher-launch")) {
 		demo_launch();
 	} else {
@@ -464,15 +508,9 @@ void demo_update(void)
 		draw_screen();
 	}
 #ifdef FRAME_DUMP
-	// Frame 6: the screen. Frame 7: the keyboard's area marked, for the
-	// contact sheet (the real keyboard is drawn after update, so it never
-	// shows in dumps). Frame 8: a caption for the contact sheet.
-	char file[64];
-	demo_frames++;
-	if (demo_frames == 6) {
-		snprintf(file, sizeof file, "demo-%02d-%s.pbm", demo_step + 1, name);
-		dump_frame(file);
-	} else if (demo_frames == 7 && app.form.keyboard) {
+	// Frame 7: the keyboard's area marked, for the contact sheet (the demo
+	// doesn't open the real one). Frame 8: a caption for it.
+	if (demo_frames == 7 && app.form.keyboard) {
 		pd->graphics->fillRect(KB_X, 0, W - KB_X, H, GRAY);
 		pd->graphics->fillRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, kColorWhite);
 		pd->graphics->drawRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, 2, kColorBlack);

@@ -10,12 +10,19 @@
 
 #include "pd_api.h"
 
+#define FAKE_EPOCH 818000000   // when the fake clock started, in seconds since 2000
+
 typedef struct { char name[32]; uint8_t data[4096]; int len; } fake_file_data;
 
 typedef struct {
 	uint32_t  ms;              // the clock
 	PDButtons pushed;          // pressed since the last frame; the test clears it after one
 	float     crank;           // turned since the last frame
+	bool      docked;          // the crank is in
+	bool      stays_awake;     // auto-lock is off
+	int       notes;           // sounds played
+	struct { char title[24]; int value; PDMenuItemCallbackFunction *call; void *ud; } menu[4];
+	int       menu_items;
 	float     fps;             // what the app asked for
 	PDPeripherals peripherals;
 
@@ -42,6 +49,8 @@ extern fake_playdate fake;
 PlaydateAPI *fake_start(void);                       // a fresh Playdate
 void fake_file(const char *name, const void *data, int len);
 void fake_opened(PDNetErr err);                      // answers open()
+
+void fake_menu(const char *title);                   // picks an item in the Playdate's menu
 
 // One SSH message carrying text for our channel, unencrypted.
 void fake_ssh_data(uint32_t channel, const char *text);

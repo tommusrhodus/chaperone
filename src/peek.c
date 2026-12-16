@@ -1,5 +1,5 @@
-// One agent's screen, as herdr sent it, with the menu or suggested reply
-// found on it drawn underneath.
+// One agent's screen, as herdr sent it, with its answers underneath: the
+// options on the agent's own menu, or replies to one that has finished.
 #include "draw.h"
 
 #include <stdio.h>
@@ -13,6 +13,8 @@
 // It's worked out once for each screen.
 typedef enum { TEXT, RULE, BOXED } line_kind;
 #define MAX_LINES 900
+#define TEXT_LEFT 12                        // the panel is 4 px in, and its text 8 px more
+#define TEXT_W    (W - 2 * TEXT_LEFT - 6)   // clear of the scroll bar
 static struct {
 	int    serial;      // which screen this is, or -1 (opening one sets that)
 	size_t len;         // and how much of it
@@ -113,7 +115,7 @@ static void lay_out(size_t len)
 	const char *s = app.pg->screen, *limit = s + len;
 	char *out = layout.text;
 	const char *end = layout.text + sizeof layout.text - 8;
-	int width = W - 2 * MARGIN - 10;
+	int width = TEXT_W;
 	layout.count = 0;
 	while (s < limit && *s && layout.count < MAX_LINES) {
 		const char *nl = memchr(s, '\n', (size_t)(limit - s));
@@ -144,6 +146,7 @@ void peek_open(int index)
 {
 	const pager_item *it = &app.pg->items[index];
 	snprintf(app.peek.of, sizeof app.peek.of, "%s", it->address);
+	snprintf(app.peek.name, sizeof app.peek.name, "%s", pager_name(it));   // it may leave the list
 	app.peek.serial = app.pg->screen_serial;
 	app.peek.finished = it->finished;
 	app.peek.turn = it->turn;
@@ -170,51 +173,78 @@ static bool peek_outdated(const pager_item *it)
 	       (it->finished ? it->turn != app.peek.turn : it->status_ms != app.peek.status_ms);
 }
 
+// The replies to an agent that has finished a turn.
+static void offer_replies(void)
+{
+	menu *m = &app.peek.menu;
+	memset(m, 0, sizeof *m);
+	app.peek.suggested = -1;
+	bool suggests = menu_find_suggestion(app.pg->screen, app.peek.suggest, sizeof app.peek.suggest, &m->start);
+	snprintf(m->label[m->count++], MENU_LABEL_SIZE, "Yes");
+	snprintf(m->label[m->count++], MENU_LABEL_SIZE, "No");
+	if (suggests) {
+		app.peek.suggested = m->count;
+		snprintf(m->label[m->count++], MENU_LABEL_SIZE, "%s", app.peek.suggest);
+	}
+	app.peek.type = m->count;
+	snprintf(m->label[m->count++], MENU_LABEL_SIZE, "Type something");
+}
+
+#define HINT_MS 4000   // it covers some of the text, so not for long
+
 void peek_follow(void)
 {
 	pager *p = app.pg;
+	if (app.form.editing) return;   // a reply is being typed: peek_typed checks what it's for
 	int i = find_item(app.peek.of);
 	const pager_item *it = i >= 0 ? &p->items[i] : NULL;
 	if (it && !it->answered && peek_outdated(it)) { peek_open(i); return; }
 	if (!peek_loaded() || app.peek.read_serial == p->screen_serial) return;
 
-	// A new screen: the menu on it, for an agent that's blocked, or the
-	// suggested reply in its input box, for one that finished.
 	app.peek.read_serial = p->screen_serial;
-	if (!it || it->finished || !menu_find(p->screen, &app.peek.menu)) app.peek.menu.count = app.peek.menu.cursor = 0;
-	if (!it || !it->finished || !menu_find_suggestion(p->screen, app.peek.suggest, sizeof app.peek.suggest, &app.peek.suggest_start))
-		app.peek.suggest[0] = 0;
-	app.peek.pick = app.peek.menu.cursor;
+	app.peek.hint_until = now() + HINT_MS;
+	app.peek.suggested = app.peek.type = -1;
+	if (it && it->finished) offer_replies();
+	else if (!it || !menu_find(p->screen, &app.peek.menu)) app.peek.menu.count = 0;
+	app.peek.pick = app.peek.menu.count ? app.peek.menu.cursor : 0;
 	app.peek.pick_top = 0;
 }
 
 bool peek_has_menu(const pager_item *it)
 {
-	return it && !it->finished && !it->answered && peek_loaded() && app.peek.menu.count >= 2;
+	return it && !it->answered && !is_auth(it) && peek_loaded() && app.peek.menu.count >= 2;
 }
 
-bool peek_has_suggestion(const pager_item *it)
+void peek_typed(const char *text)
 {
-	return it && it->finished && !it->answered && peek_loaded() && app.peek.suggest[0];
+	if (!text || !text[0] || !app.peek.open || !list_ready()) return;
+	int i = find_item(app.peek.of);
+	if (i < 0 || app.pg->items[i].answered || peek_outdated(&app.pg->items[i])) return;   // the screen shows what's new
+	pager_type(app.pg, i, text);
+	app.peek.open = false;
 }
 
 // ---------------------------------------------------------------- drawing
 
-// The laid-out lines from app.peek.top, white on a black panel between
-// the header and bottom, with a scroll bar when they don't all fit.
-static void draw_lines(int bottom)
+#define PANEL_Y (HEAD_H + 3)
+
+// The laid-out lines from app.peek.top, white on a black panel that ends at
+// bottom, with a scroll bar when they don't all fit.
+static void draw_panel(int bottom)
 {
-	int pitch = pitch_of(font.mono);
-	pd->graphics->fillRect(0, HEAD_H - 2, W, bottom - (HEAD_H - 2), kColorBlack);   // from the header's rule
-	int top_y = HEAD_H + 3, shown = (bottom - 2 - top_y) / pitch;
+	int pitch = pitch_of(font.mono), top_y = PANEL_Y + 4, shown = (bottom - 3 - top_y) / pitch;
+	pd->graphics->fillRoundRect(4, PANEL_Y, W - 8, bottom - PANEL_Y, 6, kColorBlack);
 	if (shown < 1) shown = 1;
 	int max_top = layout.count > shown ? layout.count - shown : 0;
 	if (app.peek.top < 0 || app.peek.top > max_top) app.peek.top = max_top;
+	app.peek.more = max_top > 0;
+	// The hint to use the crank is 50 px tall, in the panel's corner.
+	app.peek.crank_y = app.peek.more && bottom - PANEL_Y > 100 ? bottom - 6 : 0;
 
 	for (int i = 0; i < shown && app.peek.top + i < layout.count; i++) {
-		int k = app.peek.top + i, x = MARGIN, y = top_y + i * pitch;
+		int k = app.peek.top + i, x = TEXT_LEFT, y = top_y + i * pitch;
 		if (layout.line[k].kind == RULE) {
-			pd->graphics->drawLine(x, y + pitch / 2, W - MARGIN - 10, y + pitch / 2, 1, kColorWhite);
+			pd->graphics->drawLine(x, y + pitch / 2, x + TEXT_W, y + pitch / 2, 1, kColorWhite);
 			continue;
 		}
 		if (layout.line[k].kind == BOXED) {
@@ -223,50 +253,53 @@ static void draw_lines(int bottom)
 		}
 		draw_cps(font.mono, layout.line[k].s, layout.line[k].cps, x, y, kColorWhite);
 	}
-
-	int track = bottom - LIST_Y - 8;
-	if (max_top > 0) scroll_bar(LIST_Y + 4, track, track * shown / layout.count, app.peek.top, max_top, kColorWhite);
+	int track = bottom - PANEL_Y - 12;
+	if (app.peek.more) scroll_bar(W - 11, PANEL_Y + 6, track, track * shown / layout.count, app.peek.top, max_top, kColorWhite);
 }
 
-#define OPT_H     22
+#define OPT_H     23
 #define OPT_SHOWN 5
+#define OPT_X     30
 
-// A blocked agent's menu: the question above, the options below.
-static void draw_menu(const pager_item *it)
+// The options, with the highlighted one over two lines if it needs them. The
+// panel gets the height that's left.
+static void draw_options(void)
 {
-	int n = app.peek.menu.count, shown = n < OPT_SHOWN ? n : OPT_SHOWN;
-	if (app.peek.pick_top > app.peek.pick) app.peek.pick_top = app.peek.pick;
-	if (app.peek.pick >= app.peek.pick_top + shown) app.peek.pick_top = app.peek.pick - shown + 1;
-	int oy = LIST_BOTTOM - shown * OPT_H, right = n > shown ? W - 12 : W - 4;
+	const menu *m = &app.peek.menu;
+	int n = m->count, shown = n < OPT_SHOWN ? n : OPT_SHOWN, pick = app.peek.pick;
+	if (app.peek.pick_top > pick) app.peek.pick_top = pick;
+	if (pick >= app.peek.pick_top + shown) app.peek.pick_top = pick - shown + 1;
+	int right = n > shown ? W - 10 : W - 4, text_w = right - OPT_X - 8;
+	int tag_w = width_of(font.tiny, "suggested") + 10;
+	int wide = pick == app.peek.suggested ? text_w - tag_w : text_w;
+	int pick_h = OPT_H + (count_lines(font.small, m->label[pick], wide, 2) - 1) * PITCH;
+	int oy = FOOT_Y - 2 - (shown - 1) * OPT_H - pick_h;
 
-	draw_lines(oy - 3);
-	for (int i = 0; i < shown; i++) {
-		int k = app.peek.pick_top + i, y = oy + i * OPT_H;
-		bool on = k == app.peek.pick;
+	draw_panel(oy - 3);
+	for (int i = 0, y = oy; i < shown; i++) {
+		int k = app.peek.pick_top + i, h = k == pick ? pick_h : OPT_H;
+		bool on = k == pick, tagged = k == app.peek.suggested;
 		LCDColor c = on ? kColorWhite : kColorBlack;
-		if (on) pd->graphics->fillRoundRect(4, y + 1, right - 4, OPT_H - 2, 6, kColorBlack);
+		if (on) pd->graphics->fillRoundRect(4, y, right - 4, h - 1, 10, kColorBlack);
 		char num[12];
 		snprintf(num, sizeof num, "%d", k + 1);
 		draw_text(font.tiny, num, 22 - width_of(font.tiny, num), y + 4, c);
-		draw_line(on ? font.bold : font.small, app.peek.menu.label[k], 30, y + 2, right - 30 - 8, c);
+		int w = tagged ? text_w - tag_w : text_w;
+		if (on) draw_para(font.small, m->label[k], OPT_X, y + 1, w, 2, c, kAlignTextLeft);
+		else draw_line(font.small, m->label[k], OPT_X, y + 1, w, c);
+		if (tagged) draw_text(font.tiny, "suggested", right - 8 - tag_w + 10, y + 4, c);
+		y += h;
 	}
-	int track = shown * OPT_H - 6;
-	if (n > shown) scroll_bar(oy + 3, track, track * shown / n, app.peek.pick_top, n - shown, kColorBlack);
-	hint h[] = { {'A', "Choose"}, {'B', is_question(it) ? "Dismiss" : "Deny"}, {'V', "Move"}, {'L', "Back"} };
-	draw_footer(h, 4);
+	int track = FOOT_Y - 6 - oy;
+	if (n > shown) scroll_bar(W - 6, oy + 2, track, track * shown / n, app.peek.pick_top, n - shown, kColorBlack);
 }
 
-// A finished agent's suggested reply, drawn like a highlighted option
-// under its screen, in place of its input box. ▶ sends it.
-static void draw_suggestion(void)
+// A reply being typed. The keyboard covers the right of the screen.
+static void draw_typing(void)
 {
-	int oy = LIST_BOTTOM - OPT_H, right = W - 4;
-	draw_lines(oy - 3);
-	pd->graphics->fillRoundRect(4, oy + 1, right - 4, OPT_H - 2, 6, kColorBlack);
-	key_mark('R', 13, oy + 3, kColorWhite);
-	draw_line(font.bold, app.peek.suggest, 30, oy + 2, right - 30 - 8, kColorWhite);
-	hint h[] = { {'R', "Send"}, {'A', "Yes"}, {'B', "No"}, {'L', "Back"}, {'C', "Scroll"} };
-	draw_footer(h, 5);
+	draw_panel(FOOT_Y - 40);
+	draw_field(4, FOOT_Y - 34, KB_X - 12, app.form.draft, false, false, true);
+	draw_line(font.small, "Reply, then OK to send", MARGIN, FOOT_Y - 4, KB_X - 2 * MARGIN, kColorBlack);
 }
 
 void peek_draw(void)
@@ -274,33 +307,34 @@ void peek_draw(void)
 	pager *p = app.pg;
 	int i = find_item(app.peek.of);
 	const pager_item *it = i >= 0 ? &p->items[i] : NULL;
-	draw_header(it ? item_name(it) : app.peek.of, NULL,
-	            !it ? "moved on" : it->answered ? "answered" : it->finished ? "finished" : "waiting");
+	const char *state = !it ? "moved on" : it->answered ? "answered" : it->finished ? "finished" : "waiting";
+	draw_header(app.peek.name, NULL, app.form.keyboard ? NULL : state,
+	            it && pager_needs_answer(it) ? PILL_BLACK : PILL_OUTLINE);
+	app.peek.crank_y = 0;
 
+	legend l = { .arrow = 'L', .arrow_does = "Back" };
 	if (!peek_loaded()) {
 		spinner(W / 2, 100, 14);
 		draw_centred(font.small, "Reading the screen…", W / 2, 128, kColorBlack);
-		draw_footer((hint[]){ {'L', "Back"} }, 1);
+		draw_footer(l);
 		return;
 	}
-	bool menu = peek_has_menu(it), suggest = peek_has_suggestion(it);
-	size_t len = menu ? app.peek.menu.start : suggest ? app.peek.suggest_start : strlen(p->screen);
+	bool options = peek_has_menu(it);
+	size_t len = options ? app.peek.menu.start : strlen(p->screen);
 	if (layout.serial != p->screen_serial || layout.len != len) lay_out(len);
-	if (menu) { draw_menu(it); return; }
-	if (suggest) { draw_suggestion(); return; }
+	if (app.form.editing && app.form.edit_field == F_REPLY) { draw_typing(); return; }
 
-	draw_lines(FOOT_Y);   // down to the footer's rule
-	if (!it || it->answered) {
-		hint h[] = { {'L', "Back"}, {'C', "Scroll"} };
-		draw_footer(h, 2);
-	} else if (it->finished) {
-		hint h[] = { {'A', "Yes"}, {'B', "No"}, {'L', "Back"}, {'C', "Scroll"} };
-		draw_footer(h, 4);
-	} else if (is_question(it)) {
-		hint h[] = { {'A', "Pick highlighted"}, {'B', "Dismiss"}, {'L', "Back"} };
-		draw_footer(h, 3);
+	if (options) {
+		draw_options();
+		l.a = it->finished ? "Send" : "Choose";
+		l.b = it->finished ? "No" : is_question(it) ? "Dismiss" : "Deny";
+	} else if (!it) {
+		draw_panel(FOOT_Y - 24);
+		draw_text(font.small, "Answered somewhere else.", MARGIN, FOOT_Y - 22, kColorBlack);
 	} else {
-		hint h[] = { {'A', "Approve"}, {'B', "Deny"}, {'L', "Back"}, {'C', "Scroll"} };
-		draw_footer(h, 4);
+		draw_panel(FOOT_Y - 3);
+		if (it->answered || is_auth(it)) l.text = "Nothing to answer here";
+		else { l.a = is_question(it) ? "Pick highlighted" : "Approve"; l.b = is_question(it) ? "Dismiss" : "Deny"; }
 	}
+	draw_footer(l);
 }
