@@ -1,13 +1,24 @@
 # Chaperone
 
-Answer your coding agents from a Playdate.
+[![Build](https://github.com/tommusrhodus/chaperone/actions/workflows/build.yml/badge.svg)](https://github.com/tommusrhodus/chaperone/actions/workflows/build.yml)
 
-Chaperone connects to herdr on your Mac over SSH and lists the agents that need you:
+Answer your coding agents from a [Playdate](https://play.date).
+
+Chaperone connects to [herdr](https://herdr.dev) on your Mac over SSH and lists the agents that need you:
 
 - agents stopped at a prompt: a permission request, a question, or a sign-in
 - agents that finished a turn you haven't read yet, such as an agent in auto mode asking "Want me to push this?"
 
-From the Playdate you can approve or deny a request, pick one of a question's options, or reply to an agent that has finished: yes, no, or the reply Claude Code suggests.
+You can approve or deny a request, pick one of a question's options, or reply to an agent that has finished: yes, no, the reply Claude Code suggests, or your own words.
+
+| | |
+| --- | --- |
+| ![The list of waiting agents, with Approve and Deny on the buttons](screenshots/list.png) | ![An agent's question, with its options to choose from](screenshots/options.png) |
+| The agents waiting for you | Pick one of a question's options |
+| ![A finished agent's last message, with replies to choose from](screenshots/replies.png) | ![A bar saying an approval is about to be sent, with Undo on the B button](screenshots/undo.png) |
+| Reply to an agent that has finished | Take an answer back before it's sent |
+
+There are more in [`screenshots`](screenshots).
 
 Chaperone isn't made by Panic or by herdr's authors.
 
@@ -18,25 +29,22 @@ Chaperone isn't made by Panic or by herdr's authors.
 - Remote Login turned on in the Mac's sharing settings.
 - The Playdate and the Mac on the same network. Use the Mac's IP address: `.local` names don't resolve on the Playdate.
 
-## Build and install
+## Install
 
-Install the [Playdate SDK](https://play.date/dev/) and run:
+Download `Chaperone.pdx.zip` from the [latest release](https://github.com/tommusrhodus/chaperone/releases/latest), then either:
 
-```sh
-make
-```
+- **Over Wi-Fi:** upload the zip at [play.date/account/sideload](https://play.date/account/sideload/), then download the app from your Playdate's settings.
+- **Over USB:** unzip it and copy `Chaperone.pdx` to the Playdate's `Games` folder. With the [Playdate SDK](https://play.date/dev/) installed:
 
-That builds `Chaperone.pdx` for the device and the Simulator. The fingerprint font comes from the SDK at build time: the SDK's licence doesn't allow passing on its files, so they aren't in this repository.
+  ```sh
+  pdutil /dev/cu.usbmodemPDU1_* datadisk    # the Playdate shows up as a disk
+  cp -R Chaperone.pdx /Volumes/PLAYDATE/Games/
+  diskutil eject /Volumes/PLAYDATE
+  ```
 
-To install it on a Playdate connected over USB:
+  `pdutil` is in the SDK's `bin` folder.
 
-```sh
-pdutil /dev/cu.usbmodemPDU1_* datadisk    # the Playdate shows up as a disk
-cp -R Chaperone.pdx /Volumes/PLAYDATE/Games/
-diskutil eject /Volumes/PLAYDATE
-```
-
-`pdutil` is in the SDK's `bin` folder. You can also sideload the `.pdx` through your account on play.date.
+To build it yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## First-time setup
 
@@ -47,7 +55,7 @@ diskutil eject /Volumes/PLAYDATE
    ssh-keygen -lvf /etc/ssh/ssh_host_ed25519_key.pub
    ```
 
-   Press Ⓐ only if they match.
+   Press Ⓐ only if they match. Your password isn't sent until you do.
 3. Chaperone logs in with your password once. It adds its own key to `~/.ssh/authorized_keys`, saves the connection, and forgets the password.
 
 From then on it logs in with that key. To pair again, or with another Mac, choose "change mac" from the Playdate's menu.
@@ -77,7 +85,7 @@ The bar at the top left is the Playdate's battery. On USB power the system may n
 
 An agent's own text is set in Chaperone Mono, a monospaced font, and its screen shows white on black. Characters the font lacks become plain ones (`❯` becomes `>`), or fall back to Roobert.
 
-An agent leaves the list when it starts working again, or once herdr marks its turn as read.
+An agent leaves the list when it starts working again, or once herdr marks its turn as read. If a finished agent doesn't show up, check whether it was on screen in herdr on your Mac: that can count as reading it. Agents waiting for an answer always show.
 
 For a moment after the list or a screen changes by itself, Chaperone ignores Ⓐ, Ⓑ and ▶, so you can't answer something you haven't seen.
 
@@ -85,7 +93,7 @@ For a moment after the list or a screen changes by itself, Chaperone ignores Ⓐ
 
 **The Playdate's menu.** "change mac" opens setup. "sounds" plays two notes when an agent starts waiting for an answer. "stay awake" stops the Playdate locking by itself while Chaperone is connected. Both start switched on.
 
-**Saving power.** Switch "stay awake" off to let the Playdate lock after 3 minutes, as usual. Chaperone redraws the screen only when something on it changes. After 10 seconds with nothing pressed it also checks for presses and messages only once a second, so the press that wakes it can take up to a second to register. The accelerometer is on only while Chaperone collects random numbers: at launch and during setup.
+**Saving power.** Chaperone keeps Wi-Fi on so that herdr can tell it about agents straight away. In one test, unplugged and connected with "stay awake" on, a Playdate used about 28% of its battery an hour. Switch "stay awake" off to let the Playdate lock after 3 minutes, as usual. Chaperone redraws the screen only when something on it changes. After 10 seconds with nothing pressed it also checks for presses and messages only once a second, so the press that wakes it can take up to a second to register. The accelerometer is on only while Chaperone collects random numbers: at launch and during setup.
 
 ## Security
 
@@ -109,15 +117,9 @@ How the pieces fit:
 - **Random numbers.** The Playdate has no secure random source. At launch and during setup, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool, every frame. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
 - **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (replies), and dismisses a finished agent with `terminal.label`, which sets herdr's `herdr.seen` label to the turn you've read.
 
-## Development
+## Contributing
 
-- GitHub Actions (`.github/workflows/build.yml`) runs the tests and builds the app on each push to `trunk` and each pull request. The build is attached to the run, with the `pdex.elf` that crash addresses are looked up in. To publish a release, set `version=` in `Source/pdxinfo` and push a matching tag, such as `v0.2`.
-- `make test` runs the tests, on the Mac. `tests/app_test.c` runs the whole app on a pretend Playdate, with the test pressing the buttons and playing the Mac. The others check how option lists and the input box are read off an agent's screen, the fingerprint's picture, and SHA-256.
-- `make harness` builds `build-mac/harness`, which runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. Usage is at the top of `tools/harness.c`.
-- `make demo` builds `build/Demo.pdx`, a Simulator version that steps through every screen with made-up data and saves each one to its data folder.
-- To keep a log on the device, build with `make EXTRA_DEFS=-DLOG_FILE`. Chaperone then appends to `log.txt` in its data folder. Once a minute it logs how many frames it ran and drew, how long they took, and the battery level.
-- `src/app.h` says what each of the app's files does.
-- For testing, a `setup.txt` in the data folder with `host=`, `user=` and `password=` lines fills in the setup form. Chaperone deletes it as soon as it has read it. It holds your password in plain text until then, so only use it on a Playdate you control.
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to build, test and release Chaperone.
 
 ## Third-party code
 
@@ -127,4 +129,4 @@ How the pieces fit:
 
 ## Licence
 
-Chaperone is released under the MIT licence: see `LICENSE`. The third-party code and font above keep their own licences.
+Chaperone is released under the MIT licence: see [`LICENSE`](LICENSE). The third-party code and font above keep their own licences.

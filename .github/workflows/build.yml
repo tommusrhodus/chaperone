@@ -1,4 +1,4 @@
-# Tests and builds Chaperone for the Playdate. A tag like v0.2 also publishes
+# Tests and builds Chaperone for the Playdate. A tag like v1.1 also publishes
 # the build as a GitHub release; the tag must match version= in Source/pdxinfo.
 name: Build
 
