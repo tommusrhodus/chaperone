@@ -1,7 +1,6 @@
-// Checks pager_find_options against the menus Claude Code draws, and
-// pager_find_suggestion against its input box.
-//   cc -std=c11 -Wall -Wextra -Isrc -Ivendor/jsmn tests/options_test.c src/pager.c -o /tmp/options_test && /tmp/options_test
-#include "pager.h"
+// Checks menu_find against the menus Claude Code draws, and
+// menu_find_suggestion against its input box. Run it with `make test`.
+#include "menu.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -11,8 +10,8 @@ static int failures;
 static void expect(const char *name, const char *screen, int count, int cursor, const char *first, const char *last,
                    const char *starts_with)
 {
-	pager_options o;
-	bool found = pager_find_options(screen, &o);
+	menu o;
+	bool found = menu_find(screen, &o);
 	bool ok = found == (count > 0) && o.count == count;
 	if (ok && count) {
 		ok = o.cursor == cursor && !strcmp(o.label[0], first) && !strcmp(o.label[count - 1], last) &&
@@ -28,9 +27,9 @@ static void expect(const char *name, const char *screen, int count, int cursor, 
 
 static void suggestion(const char *name, const char *screen, const char *want, const char *starts_with)
 {
-	char out[PAGER_SUGGESTION];
+	char out[MENU_SUGGESTION];
 	size_t start;
-	bool found = pager_find_suggestion(screen, out, sizeof out, &start);
+	bool found = menu_find_suggestion(screen, out, sizeof out, &start);
 	bool ok = want ? found && !strcmp(out, want) && !strncmp(screen + start, starts_with, strlen(starts_with))
 	               : !found;
 	printf("%s %s\n", ok ? "ok  " : "FAIL", name);
@@ -73,7 +72,7 @@ int main(void)
 
 	expect("no trailing newline", "Pick one\n❯ 1. Yes\n  2. No", 2, 0, "Yes", "No", "❯ 1. Yes");
 
-	char big[PAGER_SCREEN_SIZE];
+	char big[32 * 1024];
 	size_t n = 0;
 	for (int i = 0; i < 600; i++) n += (size_t)snprintf(big + n, sizeof big - n, "line %d\n", i);
 	snprintf(big + n, sizeof big - n, "❯ 1. Yes\n  2. No\n");

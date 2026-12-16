@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "b64.h"
+#include "hex.h"
 #include "monocypher.h"
 #include "monocypher-ed25519.h"
 
@@ -36,13 +37,6 @@ void pair_init(pairing *p, const uint8_t noise[32], pair_send_fn send, void *ctx
 	p->send_ctx = ctx;
 }
 
-static int hexval(char c)
-{
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	return -1;
-}
-
 // Both secrets come from the device noise and the Mac's random bytes.
 static void derive(pairing *p, const uint8_t mac[32])
 {
@@ -64,13 +58,10 @@ static void on_line(pairing *p, const char *line)
 	if (!strncmp(line, "HC ", 3)) {
 		snprintf(p->hc_path, sizeof p->hc_path, "%s", line + 3);
 	} else if (!strncmp(line, "RND ", 4)) {
-		const char *h = line + 4;
 		uint8_t mac[32];
-		if (strlen(h) != 64) { snprintf(p->error, sizeof p->error, "bad random bytes from the Mac"); return; }
-		for (int i = 0; i < 32; i++) {
-			int hi = hexval(h[2*i]), lo = hexval(h[2*i+1]);
-			if (hi < 0 || lo < 0) { snprintf(p->error, sizeof p->error, "bad random bytes from the Mac"); return; }
-			mac[i] = (uint8_t)(hi << 4 | lo);
+		if (!hex_read32(mac, line + 4, strlen(line + 4))) {
+			snprintf(p->error, sizeof p->error, "bad random bytes from the Mac");
+			return;
 		}
 		derive(p, mac);
 		crypto_wipe(mac, sizeof mac);

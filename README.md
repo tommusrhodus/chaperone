@@ -70,7 +70,11 @@ An agent's own text is set in Chaperone Mono, a monospaced font, and its screen 
 
 An agent leaves the list when it starts working again, or once herdr marks its turn as read.
 
-**Saving power.** After 10 seconds with nothing pressed, Chaperone draws one frame a second. The next press wakes it, so that press can take up to a second to register.
+If the list or a screen changes just as you press Ⓐ, Ⓑ or ▶, Chaperone ignores that press, so you can't answer something you haven't seen.
+
+**Offline.** If the connection drops, Chaperone tries again after 5 seconds, then 10, 20 and every 30. Ⓐ tries now. Locking the Playdate closes the connection, and unlocking opens it again.
+
+**Saving power.** Chaperone redraws the screen only when something on it changes. After 10 seconds with nothing pressed it also checks for presses and messages only once a second, so the press that wakes it can take up to a second to register. The accelerometer is on only while Chaperone collects random numbers: at launch and during setup.
 
 ## Security
 
@@ -91,28 +95,16 @@ But `hc connect` can answer your agents, and an agent can run commands. Treat th
 How the pieces fit:
 
 - **SSH.** Chaperone has its own SSH client, built on [Monocypher](https://monocypher.org). It supports curve25519-sha256 key exchange with strict key exchange, ssh-ed25519 host keys and chacha20-poly1305. It accepts the host key on first use, after you've checked the fingerprint, and refuses any other host key after that.
-- **Random numbers.** The Playdate has no secure random source. Every frame, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
+- **Random numbers.** The Playdate has no secure random source. At launch and during setup, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool, every frame. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
 - **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (yes or no).
 
 ## Development
 
-- The tests run on the Mac:
-
-  ```sh
-  cc -std=c11 -Isrc -Ivendor/jsmn tests/options_test.c src/pager.c -o options_test && ./options_test
-  cc -std=c11 -Isrc tests/sha256_test.c src/sha256.c -o sha256_test && ./sha256_test
-  ```
-
-  The first checks how option lists and the input box are read off an agent's screen. The second checks SHA-256.
-- `tools/harness.c` runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. It gets events on a second channel, as the Playdate does, and counts its list requests. Set `HARNESS_POLL=1` to poll instead. Usage is at the top of the file. Build it with:
-
-  ```sh
-  cc -std=c11 -Isrc -Ivendor/monocypher -Ivendor/jsmn tools/harness.c src/ssh.c src/sha256.c src/config.c \
-     src/pager.c src/pair.c src/b64.c src/rng.c vendor/monocypher/monocypher.c \
-     vendor/monocypher/monocypher-ed25519.c -o harness
-  ```
-- `make DYLIB_FLAGS="-dynamiclib -rdynamic -DFRAME_DUMP -DDEMO"` builds a Simulator version that steps through every screen with made-up data. With `FRAME_DUMP`, it also saves each screen to the data folder.
-- To keep a log on the device, build with `make EXTRA_DEFS=-DLOG_FILE`. Chaperone then appends to `log.txt` in its data folder.
+- `make test` runs the tests, on the Mac. `tests/app_test.c` runs the whole app on a pretend Playdate, with the test pressing the buttons and playing the Mac. The others check how option lists and the input box are read off an agent's screen, and SHA-256.
+- `make harness` builds `build-mac/harness`, which runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. Usage is at the top of `tools/harness.c`.
+- `make demo` builds `build/Demo.pdx`, a Simulator version that steps through every screen with made-up data and saves each one to its data folder.
+- To keep a log on the device, build with `make EXTRA_DEFS=-DLOG_FILE`. Chaperone then appends to `log.txt` in its data folder. Once a minute it logs how many frames it ran and drew, how long they took, and the battery level.
+- `src/app.h` says what each of the app's files does.
 - For testing, a `setup.txt` in the data folder with `host=`, `user=` and `password=` lines fills in the setup form. Chaperone deletes it as soon as it has read it. It holds your password in plain text until then, so only use it on a Playdate you control.
 
 ## Third-party code

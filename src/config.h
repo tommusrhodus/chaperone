@@ -1,4 +1,5 @@
-// The app's settings, written by tools/provision.py as config.txt:
+// The app's settings, kept in config.txt. Setup writes it (link.c), and so
+// can tools/provision.py:
 //
 //   host=192.168.1.10
 //   port=22
@@ -24,5 +25,8 @@ typedef struct {
 
 // Parses config.txt's contents. Returns NULL, or what is missing or wrong.
 const char *config_parse(app_config *c, const char *text, size_t size);
+
+// Writes config.txt's contents. Returns their length, or -1 if they don't fit.
+int config_format(const app_config *c, char *out, size_t cap);
 
 #endif

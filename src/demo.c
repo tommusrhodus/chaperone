@@ -1,11 +1,16 @@
-// Demo mode, for DEMO builds only (main.c includes this under #ifdef DEMO).
-// It steps through every screen with made-up data and never touches the
+// Demo mode, for DEMO builds only. It steps through every screen with made-up data and never touches the
 // network, so the Simulator can show them all. With FRAME_DUMP as well, it
 // saves each screen as demo-NN-name.pbm in the data folder, and writes
 // demo-done after the first pass. Build it with
-//   make DYLIB_FLAGS="-dynamiclib -rdynamic -DFRAME_DUMP -DDEMO"
+//   make demo
 // It also draws the launcher art (card, icon, launch image) from the same
 // drawing code, for Source/launcher.
+
+#ifdef DEMO
+#include "draw.h"
+
+#include <stdio.h>
+#include <string.h>
 
 #define DEMO_HOLD_MS 900
 
@@ -94,31 +99,33 @@ static const char demo_suggest_screen[] =
 static void demo_reset(void)
 {
 	app.phase = SETUP;
-	app.pairing = false;
-	app.editing = false;
-	app.field = F_HOST;
-	app.form_error[0] = 0;
-	app.host[0] = app.user[0] = app.password[0] = app.draft[0] = 0;
+	app.link.pairing = false;
+	app.form.editing = false;
+	app.form.field = F_HOST;
+	app.form.error[0] = 0;
+	app.form.host[0] = app.form.user[0] = app.form.password[0] = app.form.draft[0] = 0;
 	app.message[0] = 0;
-	app.peek = false;
-	app.opts_serial = -1;
-	app.top = 0;
-	app.selected[0] = 0;
-	app.pager_started = false;
-	app.retry_at = now() + RETRY_MS;
+	app.peek.open = false;
+	peek_forget_layout();
+	app.peek.read_serial = -1;
+	app.list.top = 0;
+	app.list.selected[0] = 0;
+	app.link.pager_started = false;
+	app.link.retry_at = now() + 5000;
+	app.link.retry_wait = 5000;
 	pager_init(app.pg, NULL, NULL);
+	app.note_serial = 0;   // so each toast gets its full time
 	memset(app.ssh, 0, sizeof *app.ssh);
 	memset(&app.cfg, 0, sizeof app.cfg);
 	snprintf(app.cfg.host, sizeof app.cfg.host, "192.168.1.20");
 	demo_keyboard = false;
-	demo_steady_caret = true;
 }
 
 static void demo_filled(void)
 {
-	snprintf(app.host, sizeof app.host, "192.168.1.20");
-	snprintf(app.user, sizeof app.user, "jdoe");
-	snprintf(app.password, sizeof app.password, "correct-horse");
+	snprintf(app.form.host, sizeof app.form.host, "192.168.1.20");
+	snprintf(app.form.user, sizeof app.form.user, "jdoe");
+	snprintf(app.form.password, sizeof app.form.password, "correct-horse");
 }
 
 static void demo_item(const char *address, const char *title, const char *kind, const char *msg, bool answered)
@@ -136,7 +143,7 @@ static void demo_item(const char *address, const char *title, const char *kind, 
 static void demo_running(int agents)
 {
 	app.phase = RUNNING;
-	app.pager_started = true;
+	app.link.pager_started = true;
 	app.pg->have_list = true;
 	app.pg->agents = agents;
 }
@@ -159,8 +166,9 @@ static void demo_many(void)
 	app.pg->items[app.pg->count - 1].turn = 3;
 }
 
-static void demo_note(const char *text)
+static void demo_note(pager_note_kind kind, const char *text)
 {
+	app.pg->note_kind = kind;
 	snprintf(app.pg->note, sizeof app.pg->note, "%s", text);
 	app.pg->note_serial++;
 }
@@ -168,13 +176,14 @@ static void demo_note(const char *text)
 static void demo_peek_of(const char *of, const char *screen, int top)
 {
 	demo_many();
-	app.peek = true;
-	snprintf(app.peek_of, sizeof app.peek_of, "%s", of);
+	app.peek.open = true;
+	app.peek.finished = !strcmp(of, "t7");
+	snprintf(app.peek.of, sizeof app.peek.of, "%s", of);
 	snprintf(app.pg->screen, sizeof app.pg->screen, "%s", screen);
 	app.pg->screen_serial = 2;
-	app.peek_serial = 1;
-	app.peek_turn = 3;
-	app.peek_top = top;
+	app.peek.serial = 1;
+	app.peek.turn = 3;
+	app.peek.top = top;
 }
 
 static void demo_peek(int top, bool gone) { demo_peek_of(gone ? "t9" : "t1s", demo_screen, top); }
@@ -193,7 +202,7 @@ static void icon_mark(int x, int y, int s, LCDColor c)   // s: 1 = 16 px, 2 = 32
 	pd->graphics->fillRect(x + 5 * s, y + 8 * s, 3 * s, s, c);       // _
 	pd->graphics->fillEllipse(x + 8 * s - 1, y + 8 * s - 1, 8 * s + 2, 8 * s + 2, 0, 360, other(c));
 	pd->graphics->fillEllipse(x + 8 * s, y + 8 * s, 8 * s, 8 * s, 0, 360, c);
-	if (s >= 2) draw_text(app.tiny, "A", x + 8 * s + (8 * s - width_of(app.tiny, "A")) / 2, y + 8 * s + 1, other(c));
+	if (s >= 2) draw_text(font.tiny, "A", x + 8 * s + (8 * s - width_of(font.tiny, "A")) / 2, y + 8 * s + 1, other(c));
 	else pd->graphics->fillRect(x + 11, y + 11, 2, 2, other(c));
 }
 
@@ -201,8 +210,8 @@ static void demo_card(int x0, int y0)   // 350 x 155
 {
 	pd->graphics->fillRect(x0, y0, 350, 155, kColorWhite);
 	icon_mark(x0 + 20, y0 + 22, 2, kColorBlack);
-	draw_text(app.big, "Chaperone", x0 + 20, y0 + 60, kColorBlack);
-	draw_para(app.small, "Answer your coding agents from your Playdate.", x0 + 20, y0 + 94, 166, 3,
+	draw_text(font.big, "Chaperone", x0 + 20, y0 + 60, kColorBlack);
+	draw_para(font.small, "Answer your coding agents from your Playdate.", x0 + 20, y0 + 94, 166, 3,
 	          kColorBlack, kAlignTextLeft);
 
 	// The two buttons that do the work.
@@ -214,8 +223,8 @@ static void demo_card(int x0, int y0)   // 350 x 155
 	for (int i = 0; i < 2; i++) {
 		int cx = x0 + 232, cy = y0 + 51 + i * 53;
 		pd->graphics->fillEllipse(cx - 18, cy - 18, 36, 36, 0, 360, kColorBlack);
-		draw_text(app.big, letters[i], cx - width_of(app.big, letters[i]) / 2 + 1, cy - 16, kColorWhite);
-		draw_text(app.bold, labels[i], cx + 26, cy - 10, kColorBlack);
+		draw_text(font.big, letters[i], cx - width_of(font.big, letters[i]) / 2 + 1, cy - 16, kColorWhite);
+		draw_text(font.bold, labels[i], cx + 26, cy - 10, kColorBlack);
 	}
 }
 
@@ -223,38 +232,38 @@ static void demo_launch(void)            // 400 x 240
 {
 	pd->graphics->clear(kColorWhite);
 	icon_mark(W / 2 - 16, 72, 2, kColorBlack);
-	draw_text(app.big, "Chaperone", (W - width_of(app.big, "Chaperone")) / 2, 116, kColorBlack);
+	draw_text(font.big, "Chaperone", (W - width_of(font.big, "Chaperone")) / 2, 116, kColorBlack);
 }
 
 // ---- the steps
 
 static void s_setup_empty(void) { }
-static void s_setup_user(void) { snprintf(app.host, sizeof app.host, "192.168.1.20"); app.field = F_USER; }
-static void s_setup_filled(void) { demo_filled(); app.field = F_CONNECT; }
+static void s_setup_user(void) { snprintf(app.form.host, sizeof app.form.host, "192.168.1.20"); app.form.field = F_USER; }
+static void s_setup_filled(void) { demo_filled(); app.form.field = F_CONNECT; }
 static void s_setup_error(void)
 {
-	snprintf(app.host, sizeof app.host, "192.168.1.20");
-	snprintf(app.user, sizeof app.user, "jdoe");
-	app.field = F_PASSWORD;
-	snprintf(app.form_error, sizeof app.form_error, "Fill in all three first.");
+	snprintf(app.form.host, sizeof app.form.host, "192.168.1.20");
+	snprintf(app.form.user, sizeof app.form.user, "jdoe");
+	app.form.field = F_PASSWORD;
+	snprintf(app.form.error, sizeof app.form.error, "Fill in all three first.");
 }
 static void s_setup_cancelled(void)
 {
 	demo_filled();
-	app.password[0] = 0;
-	app.field = F_PASSWORD;
-	snprintf(app.form_error, sizeof app.form_error, "The Mac stopped waiting (it allows 2 minutes). Try again.");
+	app.form.password[0] = 0;
+	app.form.field = F_PASSWORD;
+	snprintf(app.form.error, sizeof app.form.error, "The Mac stopped waiting (it allows 2 minutes). Try again.");
 }
 static void s_kb(int f, const char *draft)
 {
 	demo_filled();
-	if (f == F_HOST) app.host[0] = 0;
-	if (f == F_USER) app.user[0] = 0;
-	if (f == F_PASSWORD) app.password[0] = 0;
+	if (f == F_HOST) app.form.host[0] = 0;
+	if (f == F_USER) app.form.user[0] = 0;
+	if (f == F_PASSWORD) app.form.password[0] = 0;
 	demo_keyboard = true;
-	app.editing = true;
-	app.field = app.edit_field = f;
-	snprintf(app.draft, sizeof app.draft, "%s", draft);
+	app.form.editing = true;
+	app.form.field = app.form.edit_field = f;
+	snprintf(app.form.draft, sizeof app.form.draft, "%s", draft);
 }
 static void s_kb_host(void) { s_kb(F_HOST, "192.168.1.2"); }
 static void s_kb_host_long(void) { s_kb(F_HOST, "studio-mac-mini.office.example.com"); }
@@ -263,7 +272,7 @@ static void s_kb_password(void) { s_kb(F_PASSWORD, "correct-hor"); }
 static void s_fingerprint(void)
 {
 	app.phase = RUNNING;
-	app.pairing = true;
+	app.link.pairing = true;
 	app.ssh->state = SSH_HOSTKEY;
 	for (int i = 0; i < 32; i++) app.ssh->server_key_hash[i] = (uint8_t)(i * 73 + 41);
 }
@@ -275,18 +284,18 @@ static void s_asking(void)
 static void s_connecting(void)
 {
 	app.phase = OPENING;
-	app.pairing = true;
+	app.link.pairing = true;
 	snprintf(app.message, sizeof app.message, "Connecting to %s…", app.cfg.host);
 }
 static void s_installing(void)
 {
 	app.phase = RUNNING;
-	app.pairing = true;
+	app.link.pairing = true;
 	app.ssh->state = SSH_AUTH;
 }
 static void s_starting(void)
 {
-	app.phase = DOWN;
+	app.phase = STARTING;
 	snprintf(app.message, sizeof app.message, "Starting…");
 }
 static void s_talking(void)
@@ -297,8 +306,8 @@ static void s_talking(void)
 static void s_offline(void)
 {
 	app.phase = DOWN;
-	app.retry_at = now() + 3400;
-	snprintf(app.message, sizeof app.message, "Couldn't reach %s: timed out.\nTrying again in a few seconds.", app.cfg.host);
+	app.link.retry_at = now() + 3400;
+	snprintf(app.message, sizeof app.message, "Couldn't reach %s: timed out.", app.cfg.host);
 }
 static void s_broken(void)
 {
@@ -314,52 +323,52 @@ static void s_one(void)
 	demo_item("t1s", "✳ fix-login-bug", "permission", "Bash command: npm test -- auth/login.spec.ts", false);
 }
 static void s_many(void) { demo_many(); }
-static void s_question(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t2"); }
-static void s_answered(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t3"); }
-static void s_auth(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t4s"); }
-static void s_scrolled(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t6"); }
+static void s_question(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t2"); }
+static void s_answered(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t3"); }
+static void s_auth(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t4s"); }
+static void s_scrolled(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t6"); }
 static void s_toast(void)
 {
 	demo_many();
 	app.pg->items[0].answered = true;
-	demo_note("Approving: fix-login-bug");
+	demo_note(NOTE_YES, "Approving: fix-login-bug");
 }
 static void s_toast_deny(void)
 {
 	demo_many();
-	snprintf(app.selected, sizeof app.selected, "t5");
+	snprintf(app.list.selected, sizeof app.list.selected, "t5");
 	app.pg->items[4].answered = true;
-	demo_note("Denying: add-dark-mode-toggle-to-the-settings-page");
+	demo_note(NOTE_NO, "Denying: add-dark-mode-toggle-to-the-settings-page");
 }
-static void s_toast_bad(void) { demo_many(); demo_note("Not sent: no terminal t1s"); }
-static void s_peek_loading(void) { demo_peek(-1, false); app.pg->screen_serial = app.peek_serial; }
+static void s_toast_bad(void) { demo_many(); demo_note(NOTE_BAD, "Not sent: no terminal t1s"); }
+static void s_peek_loading(void) { demo_peek(-1, false); app.pg->screen_serial = app.peek.serial; }
 static void s_peek_bottom(void) { demo_peek(-1, false); }
 static void s_peek_top(void) { demo_peek(0, false); }
 static void s_peek_question(void) { demo_peek_of("t2", demo_question_screen, -1); }
 static void s_peek_question_moved(void)
 {
 	demo_peek_of("t2", demo_question_screen, -1);
-	pager_find_options(app.pg->screen, &app.opts);
-	app.opts_serial = app.pg->screen_serial;
-	app.pick = 2;
+	menu_find(app.pg->screen, &app.peek.menu);
+	app.peek.read_serial = app.pg->screen_serial;
+	app.peek.pick = 2;
 }
-static void s_finished(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t7"); }
+static void s_finished(void) { demo_many(); snprintf(app.list.selected, sizeof app.list.selected, "t7"); }
 static void s_peek_finished(void) { demo_peek_of("t7", demo_finished_screen, -1); }
 static void s_peek_finished_top(void) { demo_peek_of("t7", demo_finished_screen, 0); }
 static void s_peek_suggestion(void) { demo_peek_of("t7", demo_suggest_screen, -1); }
 static void s_toast_send(void)
 {
 	demo_many();
-	snprintf(app.selected, sizeof app.selected, "t7");
+	snprintf(app.list.selected, sizeof app.list.selected, "t7");
 	app.pg->items[6].answered = true;
-	demo_note("Sending: commit it and open the pull request");
+	demo_note(NOTE_YES, "Sending: commit it and open the pull request");
 }
 static void s_toast_yes(void)
 {
 	demo_many();
-	snprintf(app.selected, sizeof app.selected, "t7");
+	snprintf(app.list.selected, sizeof app.list.selected, "t7");
 	app.pg->items[6].answered = true;
-	demo_note("Saying yes: add-dark-mode-toggle");
+	demo_note(NOTE_YES, "Saying yes: add-dark-mode-toggle");
 }
 static void s_peek_gone(void) { demo_peek(-1, true); }
 static void s_card(void) { }
@@ -416,13 +425,13 @@ static const struct { const char *name; void (*set)(void); } demo_steps[] = {
 static int demo_step = -1, demo_frames;
 static uint32_t demo_since;
 
-static void demo_start(void)
+void demo_start(void)
 {
 	demo_reset();
 	demo_step = -1;
 }
 
-static void demo_update(void)
+void demo_update(void)
 {
 	if (demo_step < 0 || (int32_t)(now() - demo_since) > DEMO_HOLD_MS) {
 		demo_step++;
@@ -439,7 +448,7 @@ static void demo_update(void)
 		demo_since = now();
 		demo_frames = 0;
 	}
-	app.keyboard = demo_keyboard;
+	app.form.keyboard = demo_keyboard;
 
 	const char *name = demo_steps[demo_step].name;
 	if (!strcmp(name, "launcher-card")) {
@@ -451,7 +460,8 @@ static void demo_update(void)
 	} else if (!strcmp(name, "launcher-launch")) {
 		demo_launch();
 	} else {
-		draw();
+		if (app.peek.open) peek_follow();
+		draw_screen();
 	}
 #ifdef FRAME_DUMP
 	// Frame 6: the screen. Frame 7: the keyboard's area marked, for the
@@ -462,21 +472,22 @@ static void demo_update(void)
 	if (demo_frames == 6) {
 		snprintf(file, sizeof file, "demo-%02d-%s.pbm", demo_step + 1, name);
 		dump_frame(file);
-	} else if (demo_frames == 7 && app.keyboard) {
+	} else if (demo_frames == 7 && app.form.keyboard) {
 		pd->graphics->fillRect(KB_X, 0, W - KB_X, H, GRAY);
 		pd->graphics->fillRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, kColorWhite);
 		pd->graphics->drawRoundRect(KB_X + 14, H / 2 - 22, W - KB_X - 28, 44, 6, 2, kColorBlack);
-		draw_text(app.bold, "Keyboard", (KB_X + W - width_of(app.bold, "Keyboard")) / 2, H / 2 - 18, kColorBlack);
-		draw_text(app.tiny, "x 222-400", (KB_X + W - width_of(app.tiny, "x 222-400")) / 2, H / 2 + 2, kColorBlack);
+		draw_text(font.bold, "Keyboard", (KB_X + W - width_of(font.bold, "Keyboard")) / 2, H / 2 - 18, kColorBlack);
+		draw_text(font.tiny, "x 222-400", (KB_X + W - width_of(font.tiny, "x 222-400")) / 2, H / 2 + 2, kColorBlack);
 		snprintf(file, sizeof file, "kbmark-%02d.pbm", demo_step + 1);
 		dump_frame(file);
 	} else if (demo_frames == 8) {
 		pd->graphics->clear(kColorWhite);
 		char caption[64];
 		snprintf(caption, sizeof caption, "%02d  %s", demo_step + 1, name);
-		draw_text(app.bold, caption, 2, -1, kColorBlack);
+		draw_text(font.bold, caption, 2, -1, kColorBlack);
 		snprintf(file, sizeof file, "caption-%02d.pbm", demo_step + 1);
 		dump_frame(file);
 	}
 #endif
 }
+#endif

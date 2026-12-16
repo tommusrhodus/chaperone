@@ -19,7 +19,7 @@
 //   harness <config.txt> <seconds> --pair <keys file> [--password]
 //       Runs first-time setup: accepts the host key after printing its
 //       fingerprint, runs the setup script with <keys file> in place of
-//       ~/.ssh/authorized_keys, and prints the config it would save. Logs in
+//       ~/.ssh/authorized_keys, and saves the config beside it. Logs in
 //       with config.txt's key, or with a password typed here (--password).
 #include <netdb.h>
 #include <poll.h>
@@ -33,7 +33,7 @@
 #include "config.h"
 #include "pager.h"
 #include "pair.h"
-#include "b64.h"
+#include "menu.h"
 #include "ssh.h"
 
 static ssh_client s;
@@ -184,7 +184,7 @@ int main(int argc, char **argv)
 			if (!pager_mode || s.state != SSH_OPEN) continue;
 		} else {
 			started = true;
-			if (pager_mode) pager_start(&pg);
+			if (pager_mode) pager_start(&pg, (uint32_t)((now() - start) * 1000));
 			else for (int i = first_arg; i < argc; i++) {
 				ssh_send(&s, (const uint8_t *)argv[i], strlen(argv[i]));
 				ssh_send(&s, (const uint8_t *)"\n", 1);
@@ -228,17 +228,17 @@ int main(int argc, char **argv)
 				if (idx >= 0 && colon[1] == 'a') pager_answer(&pg, idx, true);
 				else if (idx >= 0 && colon[1] == 'd') pager_answer(&pg, idx, false);
 				else if (idx >= 0 && colon[1] == 'r') pager_read_screen(&pg, idx);
-				else if (idx >= 0 && colon[1] == 'y') pager_reply(&pg, idx, "yes");
-				else if (idx >= 0 && colon[1] == 'n') pager_reply(&pg, idx, "no");
+				else if (idx >= 0 && colon[1] == 'y') pager_reply(&pg, idx, true);
+				else if (idx >= 0 && colon[1] == 'n') pager_reply(&pg, idx, false);
 				else if (idx >= 0 && colon[1] == 's') {
-					char text[PAGER_SUGGESTION];
+					char text[MENU_SUGGESTION];
 					size_t at;
-					if (!pager_find_suggestion(pg.screen, text, sizeof text, &at)) printf("  no suggestion on the screen last read\n");
+					if (!menu_find_suggestion(pg.screen, text, sizeof text, &at)) printf("  no suggestion on the screen last read\n");
 					else { printf("  suggestion: %s\n", text); pager_accept(&pg, idx, text); }
 				}
 				else if (idx >= 0 && colon[1] == 'p') {
-					pager_options o;
-					if (!pager_find_options(pg.screen, &o)) printf("  no menu on the screen last read\n");
+					menu o;
+					if (!menu_find(pg.screen, &o)) printf("  no menu on the screen last read\n");
 					else if (option > o.count) printf("  only %d options\n", o.count);
 					else {
 						printf("  menu: %d options, cursor on %d; picking %d (%s)\n", o.count, o.cursor + 1, option,
@@ -252,19 +252,18 @@ int main(int argc, char **argv)
 	}
 	if (pair_mode) {
 		if (pr.done) {
-			char hk[65], key[65];
-			for (int i = 0; i < 32; i++) { sprintf(hk + 2*i, "%02x", s.server_key[i]); sprintf(key + 2*i, "%02x", pr.key_seed[i]); }
-			printf("--- would save config.txt:\nhost=%s\nport=%d\nuser=%s\ncommand=%s connect\nhostkey=%s\nkey=<%zu hex digits>\n",
-			       cfg.host, cfg.port, cfg.user, pr.hc_path, hk, strlen(key));
+			memcpy(cfg.host_key, s.server_key, 32);
+			memcpy(cfg.key, pr.key_seed, 32);
+			snprintf(cfg.command, sizeof cfg.command, "%.*s connect", (int)sizeof cfg.command - 9, pr.hc_path);
+			int len = config_format(&cfg, text, sizeof text);
 			char path[1100];
 			snprintf(path, sizeof path, "%s.config.txt", argv[4]);
 			FILE *o = fopen(path, "w");
-			if (o) {
-				fprintf(o, "host=%s\nport=%d\nuser=%s\ncommand=%s connect\nhostkey=%s\nkey=%s\n",
-				        cfg.host, cfg.port, cfg.user, pr.hc_path, hk, key);
-				fclose(o);
-				printf("--- saved to %s\n", path);
+			if (o && len > 0) {
+				fwrite(text, 1, (size_t)len, o);
+				printf("--- saved the config to %s\n", path);
 			}
+			if (o) fclose(o);
 		} else {
 			printf("--- setup did not finish: %s\n", pr.error[0] ? pr.error : "no OK from the Mac");
 		}

@@ -149,37 +149,36 @@ static int send_packet(ssh_client *s, const uint8_t *payload, size_t plen)
 	return 0;
 }
 
-// Takes the next whole packet off the input. Returns 1 with the payload,
-// 0 when more bytes are needed, -1 on failure. *used is how many input
-// bytes to drop once the payload has been handled.
-static int next_packet(ssh_client *s, uint8_t **payload, size_t *plen, size_t *used)
+// Opens the packet at the start of in. Returns 1 with the payload, 0 when
+// more bytes are needed, -1 on failure. *used is the packet's whole size.
+static int next_packet(ssh_client *s, uint8_t *in, size_t in_len, uint8_t **payload, size_t *plen, size_t *used)
 {
-	if (s->in_len < 4) return 0;
+	if (in_len < 4) return 0;
 	uint32_t len;
 	if (!s->enc_in) {
-		len = get32(s->in);
+		len = get32(in);
 		if (len < 5 || len > MAX_PACKET || (4 + len) % 8 != 0) return fail(s, "bad packet length");
-		if (s->in_len < 4 + (size_t)len) return 0;
+		if (in_len < 4 + (size_t)len) return 0;
 		*used = 4 + len;
 	} else {
 		uint8_t nonce[8], lenbuf[4];
 		seq_nonce(nonce, s->seq_in);
-		crypto_chacha20_djb(lenbuf, s->in, 4, s->key_s2c + 32, nonce, 0);
+		crypto_chacha20_djb(lenbuf, in, 4, s->key_s2c + 32, nonce, 0);
 		len = get32(lenbuf);
 		if (len < 8 || len > MAX_PACKET || len % 8 != 0) return fail(s, "bad packet length");
-		if (s->in_len < 4 + (size_t)len + 16) return 0;
+		if (in_len < 4 + (size_t)len + 16) return 0;
 
 		uint8_t poly_key[32] = {0}, tag[16];
 		crypto_chacha20_djb(poly_key, poly_key, 32, s->key_s2c, nonce, 0);
-		crypto_poly1305(tag, s->in, 4 + len, poly_key);
+		crypto_poly1305(tag, in, 4 + len, poly_key);
 		crypto_wipe(poly_key, sizeof poly_key);
-		if (crypto_verify16(tag, s->in + 4 + len) != 0) return fail(s, "packet failed its integrity check");
-		crypto_chacha20_djb(s->in + 4, s->in + 4, len, s->key_s2c, nonce, 1);
+		if (crypto_verify16(tag, in + 4 + len) != 0) return fail(s, "packet failed its integrity check");
+		crypto_chacha20_djb(in + 4, in + 4, len, s->key_s2c, nonce, 1);
 		*used = 4 + len + 16;
 	}
-	uint8_t pad = s->in[4];
+	uint8_t pad = in[4];
 	if (pad < 4 || (size_t)pad + 1 > len) return fail(s, "bad padding");
-	*payload = s->in + 5;
+	*payload = in + 5;
 	*plen = len - 1 - pad;
 	if (*plen == 0) return fail(s, "empty packet");
 	s->seq_in++;
@@ -413,49 +412,69 @@ static int send_userauth(ssh_client *s)
 #define MAIN_CHANNEL  0   // our ids for the two channels
 #define WATCH_CHANNEL 1
 
-static int send_channel_open(ssh_client *s, uint32_t ours)
+static int send_channel_open(ssh_client *s, uint32_t id)
 {
 	uint8_t buf[64];
 	writer w = { buf, sizeof buf, 0, false };
 	w_u8(&w, MSG_CHANNEL_OPEN);
 	w_cstr(&w, "session");
-	w_u32(&w, ours);
+	w_u32(&w, id);
 	w_u32(&w, CHAN_WINDOW);
 	w_u32(&w, CHAN_MAX_PACKET);
-	if (ours == WATCH_CHANNEL) {
-		s->watch_recv_window = CHAN_WINDOW;
-		s->watch = WATCH_OPENING;
-	} else {
-		s->recv_window = CHAN_WINDOW;
-		s->state = SSH_CHANNEL;
-	}
+	s->chan[id].recv_window = CHAN_WINDOW;
+	if (id == WATCH_CHANNEL) s->watch = WATCH_OPENING;
+	else s->state = SSH_CHANNEL;
 	return send_packet(s, buf, w.len);
 }
 
-static int send_exec(ssh_client *s, uint32_t ours)
+static int send_exec(ssh_client *s, uint32_t id)
 {
 	uint8_t buf[2048];
 	writer w = { buf, sizeof buf, 0, false };
 	w_u8(&w, MSG_CHANNEL_REQUEST);
-	w_u32(&w, ours == WATCH_CHANNEL ? s->watch_remote : s->remote_channel);
+	w_u32(&w, s->chan[id].remote);
 	w_cstr(&w, "exec");
 	w_u8(&w, 1);
 	w_cstr(&w, s->cfg.command);
 	if (w.over) return fail(s, "command too long");
-	if (ours == WATCH_CHANNEL) s->watch = WATCH_EXEC;
+	if (id == WATCH_CHANNEL) s->watch = WATCH_EXEC;
 	else s->state = SSH_EXEC;
 	return send_packet(s, buf, w.len);
 }
 
-static int send_watch_close(ssh_client *s)
+// A message that is only its type and the server's id for the channel.
+static int send_channel_message(ssh_client *s, uint32_t id, uint8_t type)
 {
-	s->watch = WATCH_ENDED;
-	if (s->watch_close_sent) return 0;
-	uint8_t buf[5];
-	buf[0] = MSG_CHANNEL_CLOSE;
-	put32(buf + 1, s->watch_remote);
-	s->watch_close_sent = true;
-	return send_packet(s, buf, 5);
+	uint8_t buf[5] = { type };
+	put32(buf + 1, s->chan[id].remote);
+	return send_packet(s, buf, sizeof buf);
+}
+
+static int send_close(ssh_client *s, uint32_t id)
+{
+	if (id == WATCH_CHANNEL) s->watch = WATCH_ENDED;
+	if (s->chan[id].close_sent) return 0;
+	s->chan[id].close_sent = true;
+	return send_channel_message(s, id, MSG_CHANNEL_CLOSE);
+}
+
+// Sends as much of data as fits in one packet and the window. Returns how
+// much that was, or -1 on failure.
+static int send_data(ssh_client *s, uint32_t id, const void *data, size_t size)
+{
+	ssh_channel *ch = &s->chan[id];
+	size_t n = size;
+	if (n > ch->send_window) n = ch->send_window;
+	if (n > ch->max_packet) n = ch->max_packet;
+	if (n > SSH_MAX_DATA) n = SSH_MAX_DATA;
+	if (n == 0) return 0;
+	uint8_t *buf = s->scratch;
+	buf[0] = MSG_CHANNEL_DATA;
+	put32(buf + 1, ch->remote);
+	put32(buf + 5, (uint32_t)n);
+	memcpy(buf + 9, data, n);
+	ch->send_window -= (uint32_t)n;
+	return send_packet(s, buf, 9 + n) == 0 ? (int)n : -1;
 }
 
 // The watch channel's command started: send it its one line, once the
@@ -463,138 +482,113 @@ static int send_watch_close(ssh_client *s)
 // command starts). A line bigger than one packet ends the channel.
 static int send_watch_input(ssh_client *s)
 {
+	const ssh_channel *ch = &s->chan[WATCH_CHANNEL];
 	size_t n = strlen(s->cfg.watch_input);
-	if (n == 0 || n > s->watch_max_packet || 9 + n > sizeof s->scratch) return send_watch_close(s);
-	if (n > s->watch_send_window) {
-		s->watch = WATCH_STARTING;
-		return 0;
-	}
-	uint8_t *buf = s->scratch;
-	buf[0] = MSG_CHANNEL_DATA;
-	put32(buf + 1, s->watch_remote);
-	put32(buf + 5, (uint32_t)n);
-	memcpy(buf + 9, s->cfg.watch_input, n);
-	s->watch_send_window -= (uint32_t)n;
-	s->watch = WATCH_ON;
-	return send_packet(s, buf, 9 + n);
+	if (n == 0 || n > ch->max_packet || n > SSH_MAX_DATA) return send_close(s, WATCH_CHANNEL);
+	s->watch = n > ch->send_window ? WATCH_STARTING : WATCH_ON;
+	if (s->watch == WATCH_STARTING) return 0;
+	return send_data(s, WATCH_CHANNEL, s->cfg.watch_input, n) < 0 ? -1 : 0;
 }
 
+// Sends what's queued for the command, as far as the window allows.
 static int flush_channel(ssh_client *s)
 {
-	while (s->state == SSH_OPEN && s->chan_out_len > 0 && s->send_window > 0) {
-		size_t n = s->chan_out_len;
-		if (n > s->send_window) n = s->send_window;
-		if (n > s->remote_max_packet) n = s->remote_max_packet;
-		if (n > 8192) n = 8192;
-		uint8_t *buf = s->scratch;
-		buf[0] = MSG_CHANNEL_DATA;
-		put32(buf + 1, s->remote_channel);
-		put32(buf + 5, (uint32_t)n);
-		memcpy(buf + 9, s->chan_out, n);
-		if (send_packet(s, buf, 9 + n) != 0) return -1;
-		s->send_window -= (uint32_t)n;
-		memmove(s->chan_out, s->chan_out + n, s->chan_out_len - n);
-		s->chan_out_len -= n;
+	while (s->state == SSH_OPEN && s->chan_out_len > 0) {
+		int n = send_data(s, MAIN_CHANNEL, s->chan_out, s->chan_out_len);
+		if (n <= 0) return n;
+		s->chan_out_len -= (size_t)n;
+		memmove(s->chan_out, s->chan_out + n, s->chan_out_len);
 	}
 	return 0;
-}
-
-static int send_close(ssh_client *s)
-{
-	if (s->close_sent) return 0;
-	uint8_t buf[5];
-	buf[0] = MSG_CHANNEL_CLOSE;
-	put32(buf + 1, s->remote_channel);
-	s->close_sent = true;
-	return send_packet(s, buf, 5);
 }
 
 // Counts data the server sent us on a channel and tops its window up when
 // half is used.
-static int consumed(ssh_client *s, uint32_t ours, size_t n)
+static int consumed(ssh_client *s, uint32_t id, size_t n)
 {
-	bool watch = ours == WATCH_CHANNEL;
-	uint32_t *window = watch ? &s->watch_recv_window : &s->recv_window;
-	if (n > *window) return fail(s, "server overran the window");
-	*window -= (uint32_t)n;
-	if (*window < CHAN_WINDOW / 2 && !(watch && s->watch_close_sent)) {
-		uint8_t buf[9];
-		buf[0] = MSG_CHANNEL_WINDOW_ADJUST;
-		put32(buf + 1, watch ? s->watch_remote : s->remote_channel);
-		put32(buf + 5, CHAN_WINDOW - *window);
-		*window = CHAN_WINDOW;
-		return send_packet(s, buf, 9);
-	}
-	return 0;
+	ssh_channel *ch = &s->chan[id];
+	if (n > ch->recv_window) return fail(s, "server overran the window");
+	ch->recv_window -= (uint32_t)n;
+	if (ch->recv_window >= CHAN_WINDOW / 2 || ch->close_sent) return 0;
+	uint8_t buf[9] = { MSG_CHANNEL_WINDOW_ADJUST };
+	put32(buf + 1, ch->remote);
+	put32(buf + 5, CHAN_WINDOW - ch->recv_window);
+	ch->recv_window = CHAN_WINDOW;
+	return send_packet(s, buf, sizeof buf);
 }
 
-// Whether `ours`, the channel a message is for, is one we opened.
-static bool our_channel(const ssh_client *s, uint32_t ours)
+// The server's answer to our opening channel id: its details, then run the command.
+static int on_channel_opened(ssh_client *s, uint32_t id, reader *r)
 {
-	return ours == MAIN_CHANNEL || (ours == WATCH_CHANNEL && s->watch != WATCH_OFF);
+	ssh_channel *ch = &s->chan[id];
+	ch->remote = r_u32(r);
+	ch->send_window = r_u32(r);
+	ch->max_packet = r_u32(r);
+	if (r->bad || ch->max_packet == 0) return fail(s, "bad channel confirmation");
+	return send_exec(s, id);
 }
 
-// A message for the watch channel. Its output goes to on_watch. A refusal
-// or a close ends only the watch channel; a malformed message or an overrun
-// window still ends the connection.
-static int on_watch_message(ssh_client *s, uint8_t type, reader *r)
+// A message for one of our channels. A refusal or a close ends only that
+// channel; a malformed message or an overrun window ends the connection.
+static int on_channel_message(ssh_client *s, uint8_t type, reader *r)
 {
-	r_u32(r);   // our id, already checked
+	uint32_t id = r_u32(r);
+	bool watch = id == WATCH_CHANNEL;
+	if (r->bad || id > WATCH_CHANNEL || (watch && s->watch == WATCH_OFF))
+		return fail(s, "message for a channel we didn't open");
+	ssh_channel *ch = &s->chan[id];
+
 	switch (type) {
 	case MSG_CHANNEL_OPEN_CONFIRMATION:
-		if (s->watch != WATCH_OPENING) return fail(s, "unexpected channel confirmation");
-		s->watch_remote = r_u32(r);
-		s->watch_send_window = r_u32(r);
-		s->watch_max_packet = r_u32(r);
-		if (r->bad) return fail(s, "bad channel confirmation");
-		return send_exec(s, WATCH_CHANNEL);
+		if (watch ? s->watch != WATCH_OPENING : s->state != SSH_CHANNEL) return fail(s, "unexpected channel confirmation");
+		return on_channel_opened(s, id, r);
 	case MSG_CHANNEL_OPEN_FAILURE:
+		if (!watch) return fail(s, s->state == SSH_CHANNEL ? "server refused the session channel" : "unexpected channel refusal");
 		if (s->watch != WATCH_OPENING) return fail(s, "unexpected channel refusal");
 		s->watch = WATCH_ENDED;
-		s->watch_close_sent = true;   // it never opened, so there's nothing to close
+		ch->close_sent = true;   // it never opened, so there's nothing to close
 		return 0;
 	case MSG_CHANNEL_WINDOW_ADJUST: {
 		uint32_t add = r_u32(r);
 		if (r->bad) return fail(s, "bad window adjust");
-		s->watch_send_window = (s->watch_send_window + add < s->watch_send_window) ? UINT32_MAX : s->watch_send_window + add;
-		return s->watch == WATCH_STARTING ? send_watch_input(s) : 0;
+		ch->send_window = add > UINT32_MAX - ch->send_window ? UINT32_MAX : ch->send_window + add;
+		if (watch) return s->watch == WATCH_STARTING ? send_watch_input(s) : 0;
+		return flush_channel(s);
 	}
-	case MSG_CHANNEL_DATA: {
+	case MSG_CHANNEL_DATA:
+	case MSG_CHANNEL_EXTENDED_DATA: {   // extended is the command's stderr: counted, not shown
+		if (type == MSG_CHANNEL_EXTENDED_DATA) r_u32(r);
 		size_t n;
 		const uint8_t *d = r_string(r, &n);
 		if (r->bad) return fail(s, "bad channel data");
-		if (consumed(s, WATCH_CHANNEL, n) != 0) return -1;
-		if (s->watch == WATCH_ON && s->cfg.on_watch && n > 0) s->cfg.on_watch(s->cfg.data_ctx, d, n);
+		if (consumed(s, id, n) != 0) return -1;
+		ssh_data_fn give = watch ? (s->watch == WATCH_ON ? s->cfg.on_watch : NULL) : s->cfg.on_data;
+		if (type == MSG_CHANNEL_DATA && give && n > 0) give(s->cfg.data_ctx, d, n);
 		return 0;
-	}
-	case MSG_CHANNEL_EXTENDED_DATA: {
-		r_u32(r);
-		size_t n;
-		r_string(r, &n);
-		if (r->bad) return fail(s, "bad channel data");
-		return consumed(s, WATCH_CHANNEL, n);
 	}
 	case MSG_CHANNEL_EOF:
 		return 0;
 	case MSG_CHANNEL_CLOSE:
-		return send_watch_close(s);
+		if (send_close(s, id) != 0) return -1;
+		if (!watch) s->state = SSH_CLOSED;
+		return 0;
 	case MSG_CHANNEL_REQUEST: {
 		size_t n;
-		r_string(r, &n);
+		const uint8_t *name = r_string(r, &n);
 		uint8_t want_reply = r_u8(r);
 		if (r->bad) return fail(s, "bad channel request");
-		if (want_reply && !s->watch_close_sent) {
-			uint8_t buf[5];
-			buf[0] = MSG_CHANNEL_FAILURE;
-			put32(buf + 1, s->watch_remote);
-			return send_packet(s, buf, 5);
-		}
-		return 0;
+		if (!watch && str_is(name, n, "exit-status")) s->exit_status = (int)r_u32(r);
+		return want_reply && !ch->close_sent ? send_channel_message(s, id, MSG_CHANNEL_FAILURE) : 0;
 	}
-	case MSG_CHANNEL_SUCCESS:
-		return s->watch == WATCH_EXEC ? send_watch_input(s) : 0;
+	case MSG_CHANNEL_SUCCESS:   // the command started
+		if (watch) return s->watch == WATCH_EXEC ? send_watch_input(s) : 0;
+		if (s->state != SSH_EXEC) return 0;
+		s->state = SSH_OPEN;
+		if (s->cfg.watch_input && s->cfg.on_watch && send_channel_open(s, WATCH_CHANNEL) != 0) return -1;
+		return flush_channel(s);
 	case MSG_CHANNEL_FAILURE:
-		return s->watch == WATCH_EXEC ? send_watch_close(s) : 0;
+		if (watch) return s->watch == WATCH_EXEC ? send_close(s, id) : 0;
+		return s->state == SSH_EXEC ? fail(s, "server refused to run the command") : 0;
 	default:
 		return fail(s, "unexpected message from server");
 	}
@@ -603,78 +597,14 @@ static int on_watch_message(ssh_client *s, uint8_t type, reader *r)
 // Messages that can arrive at any point after login.
 static int on_connection_message(ssh_client *s, uint8_t type, reader *r)
 {
-	if (type >= MSG_CHANNEL_OPEN_CONFIRMATION && type <= MSG_CHANNEL_FAILURE) {
-		// Every channel message starts with our id for the channel.
-		reader peek = *r;
-		uint32_t ours = r_u32(&peek);
-		if (peek.bad || !our_channel(s, ours)) return fail(s, "message for a channel we didn't open");
-		if (ours == WATCH_CHANNEL) return on_watch_message(s, type, r);
-	}
-	switch (type) {
-	case MSG_GLOBAL_REQUEST: {
-		size_t n;
-		r_string(r, &n);
-		uint8_t want_reply = r_u8(r);
-		if (r->bad) return fail(s, "bad global request");
-		if (want_reply) {
-			uint8_t msg = MSG_REQUEST_FAILURE;
-			return send_packet(s, &msg, 1);
-		}
-		return 0;
-	}
-	case MSG_CHANNEL_WINDOW_ADJUST: {
-		r_u32(r);
-		uint32_t add = r_u32(r);
-		if (r->bad) return fail(s, "bad window adjust");
-		s->send_window = (s->send_window + add < s->send_window) ? UINT32_MAX : s->send_window + add;
-		return flush_channel(s);
-	}
-	case MSG_CHANNEL_DATA: {
-		r_u32(r);
-		size_t n;
-		const uint8_t *d = r_string(r, &n);
-		if (r->bad) return fail(s, "bad channel data");
-		if (consumed(s, MAIN_CHANNEL, n) != 0) return -1;
-		if (s->cfg.on_data && n > 0) s->cfg.on_data(s->cfg.data_ctx, d, n);
-		return 0;
-	}
-	case MSG_CHANNEL_EXTENDED_DATA: {   // the command's stderr: counted, not shown
-		r_u32(r);
-		r_u32(r);
-		size_t n;
-		r_string(r, &n);
-		if (r->bad) return fail(s, "bad channel data");
-		return consumed(s, MAIN_CHANNEL, n);
-	}
-	case MSG_CHANNEL_EOF:
-		return 0;
-	case MSG_CHANNEL_CLOSE:
-		if (send_close(s) != 0) return -1;
-		s->state = SSH_CLOSED;
-		return 0;
-	case MSG_CHANNEL_REQUEST: {
-		r_u32(r);
-		size_t n;
-		const uint8_t *name = r_string(r, &n);
-		uint8_t want_reply = r_u8(r);
-		if (r->bad) return fail(s, "bad channel request");
-		if (str_is(name, n, "exit-status")) s->exit_status = (int)r_u32(r);
-		if (want_reply) {
-			uint8_t buf[5];
-			buf[0] = MSG_CHANNEL_FAILURE;
-			put32(buf + 1, s->remote_channel);
-			return send_packet(s, buf, 5);
-		}
-		return 0;
-	}
-	case MSG_CHANNEL_SUCCESS:
-	case MSG_CHANNEL_FAILURE:
-		return 0;
-	case MSG_KEXINIT:
-		return fail(s, "server asked to re-key; reconnecting");
-	default:
-		return fail(s, "unexpected message from server");
-	}
+	if (type >= MSG_CHANNEL_OPEN_CONFIRMATION && type <= MSG_CHANNEL_FAILURE) return on_channel_message(s, type, r);
+	if (type == MSG_KEXINIT) return fail(s, "server asked to re-key; reconnecting");
+	if (type != MSG_GLOBAL_REQUEST) return fail(s, "unexpected message from server");
+	size_t n;
+	r_string(r, &n);
+	uint8_t want_reply = r_u8(r), no = MSG_REQUEST_FAILURE;
+	if (r->bad) return fail(s, "bad global request");
+	return want_reply ? send_packet(s, &no, 1) : 0;
 }
 
 static int on_packet(ssh_client *s, const uint8_t *payload, size_t plen)
@@ -734,24 +664,7 @@ static int on_packet(ssh_client *s, const uint8_t *payload, size_t plen)
 		if (type != MSG_USERAUTH_SUCCESS) return fail(s, "unexpected login reply");
 		return send_channel_open(s, MAIN_CHANNEL);
 	case SSH_CHANNEL:
-		if (type == MSG_CHANNEL_OPEN_FAILURE) return fail(s, "server refused the session channel");
-		if (type == MSG_CHANNEL_OPEN_CONFIRMATION) {
-			uint32_t ours = r_u32(&r);
-			s->remote_channel = r_u32(&r);
-			s->send_window = r_u32(&r);
-			s->remote_max_packet = r_u32(&r);
-			if (r.bad || ours != MAIN_CHANNEL || s->remote_max_packet == 0) return fail(s, "bad channel confirmation");
-			return send_exec(s, MAIN_CHANNEL);
-		}
-		return on_connection_message(s, type, &r);
 	case SSH_EXEC:
-		if (type == MSG_CHANNEL_FAILURE) return fail(s, "server refused to run the command");
-		if (type == MSG_CHANNEL_SUCCESS) {
-			s->state = SSH_OPEN;
-			if (s->cfg.watch_input && s->cfg.on_watch && send_channel_open(s, WATCH_CHANNEL) != 0) return -1;
-			return flush_channel(s);
-		}
-		return on_connection_message(s, type, &r);
 	case SSH_OPEN:
 	case SSH_CLOSED:
 		return on_connection_message(s, type, &r);
@@ -812,18 +725,17 @@ int ssh_receive(ssh_client *s, const uint8_t *data, size_t size)
 		s->in_len -= line;
 	}
 
-	for (;;) {
-		if (s->state == SSH_FAILED) return -1;
-		uint8_t *payload;
-		size_t plen, used;
-		int got = next_packet(s, &payload, &plen, &used);
-		if (got < 0) return -1;
-		if (got == 0) return 0;
-		int rc = on_packet(s, payload, plen);
-		memmove(s->in, s->in + used, s->in_len - used);
-		s->in_len -= used;
-		if (rc != 0) return -1;
+	// Every whole packet, then move what's left to the front once.
+	size_t at = 0, plen, used;
+	uint8_t *payload;
+	int got;
+	while ((got = next_packet(s, s->in + at, s->in_len - at, &payload, &plen, &used)) > 0) {
+		at += used;
+		if (on_packet(s, payload, plen) != 0) return -1;
 	}
+	memmove(s->in, s->in + at, s->in_len - at);
+	s->in_len -= at;
+	return got;
 }
 
 const uint8_t *ssh_output(const ssh_client *s, size_t *size)

@@ -23,6 +23,7 @@
 #define SSH_IN_SIZE   (64 * 1024)
 #define SSH_OUT_SIZE  (40 * 1024)
 #define SSH_CHAN_SIZE (16 * 1024)
+#define SSH_MAX_DATA  8192          // the most channel data sent in one packet
 
 typedef void (*ssh_random_fn)(void *ctx, uint8_t *out, size_t size);
 typedef void (*ssh_data_fn)(void *ctx, const uint8_t *data, size_t size);
@@ -71,6 +72,14 @@ typedef enum {
 } ssh_state;
 
 typedef struct {
+	uint32_t remote;        // the server's id for it
+	uint32_t send_window;   // bytes we may still send
+	uint32_t max_packet;
+	uint32_t recv_window;   // bytes the server may still send
+	bool     close_sent;
+} ssh_channel;
+
+typedef struct {
 	ssh_config cfg;
 	ssh_state  state;
 	char       error[128];
@@ -104,24 +113,14 @@ typedef struct {
 	uint8_t  out[SSH_OUT_SIZE];
 	size_t   out_len;
 
-	// The session channel
-	uint32_t remote_channel;
-	uint32_t send_window;
-	uint32_t remote_max_packet;
-	uint32_t recv_window;      // bytes the server may still send
-	uint8_t  chan_out[SSH_CHAN_SIZE];
-	size_t   chan_out_len;
-	uint8_t  scratch[9 + 8192];  // one outgoing data packet's payload
-	bool     close_sent;
-	int      exit_status;      // -1 until the server reports it
-
-	// The watch channel: our id for it is 1
+	// The command's channel, and the watch channel. Our ids for them are
+	// their places here.
+	ssh_channel     chan[2];
 	ssh_watch_state watch;
-	uint32_t watch_remote;
-	uint32_t watch_send_window;
-	uint32_t watch_max_packet;
-	uint32_t watch_recv_window;
-	bool     watch_close_sent;
+	uint8_t  chan_out[SSH_CHAN_SIZE];   // waiting for the first one's window to open
+	size_t   chan_out_len;
+	uint8_t  scratch[9 + SSH_MAX_DATA]; // one outgoing data packet's payload
+	int      exit_status;               // -1 until the server reports it
 } ssh_client;
 
 // Starts the connection: queues our version line and KEXINIT.
