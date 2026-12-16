@@ -123,8 +123,9 @@ static void log_work(float started)
 	frames++;
 	busy += pd->system->getElapsedTime() - started;
 	if (now() - since < 60000) return;
-	say("%d frames, %d drawn, %d ms busy, battery %d%% %d mV", frames, draws, (int)(busy * 1000),
-	    (int)pd->system->getBatteryPercentage(), (int)(pd->system->getBatteryVoltage() * 1000));
+	say("%d frames, %d drawn, %d ms busy, battery %d%% %d mV, power %d", frames, draws, (int)(busy * 1000),
+	    (int)pd->system->getBatteryPercentage(), (int)(pd->system->getBatteryVoltage() * 1000),
+	    (int)pd->system->getPowerStatus());   // 1 charging, 2 USB
 	since = now();
 	frames = draws = 0;
 	busy = 0;

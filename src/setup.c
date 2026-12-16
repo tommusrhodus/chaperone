@@ -86,6 +86,7 @@ static void input_dial(PDButtons pushed, PDButtons held, float crank)
 	for (; app.form.dial.crank >= CRANK_STEP; app.form.dial.crank -= CRANK_STEP) step++;
 	for (; app.form.dial.crank <= -CRANK_STEP; app.form.dial.crank += CRANK_STEP) step--;
 
+	if (step) redraw();
 	int *v = &app.form.dial.value[app.form.dial.part];
 	*v += step;
 	if (*v < 0) *v = 0;

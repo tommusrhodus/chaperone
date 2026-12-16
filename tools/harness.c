@@ -9,7 +9,7 @@
 //       Actions at T seconds name a listed terminal's address: aADDR
 //       approves it, dADDR denies it, rADDR prints its screen, pNADDR picks
 //       option N from the menu on the screen last read, yADDR and nADDR
-//       reply yes or no to a finished agent, sADDR sends the suggested reply
+//       reply yes or no to a finished agent, xADDR dismisses it, sADDR sends the suggested reply
 //       in the input box on the screen last read.
 //       Example: 3:rt1s 4:at1s 15:dt1s 20:rt1w 22:p3t1w 30:yt1v 35:st1v
 //       An answer is sent 2 seconds after its action, or at the next one.
@@ -231,6 +231,7 @@ int main(int argc, char **argv)
 				else if (idx >= 0 && colon[1] == 'r') pager_read_screen(&pg, idx);
 				else if (idx >= 0 && colon[1] == 'y') pager_reply(&pg, idx, true);
 				else if (idx >= 0 && colon[1] == 'n') pager_reply(&pg, idx, false);
+				else if (idx >= 0 && colon[1] == 'x') pager_dismiss(&pg, idx);
 				else if (idx >= 0 && colon[1] == 's') {
 					char text[MENU_SUGGESTION];
 					size_t at;

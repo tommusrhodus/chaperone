@@ -49,6 +49,7 @@ static void input_peek(PDButtons pushed, float crank)
 	if (lines != 0 && app.peek.top >= 0) {   // -1: not drawn yet, so it's at the end
 		app.peek.top += lines;               // drawing stops it at the end
 		if (app.peek.top < 0) app.peek.top = 0;
+		redraw();
 	}
 
 	if (!it || it->answered || is_auth(it)) return;
@@ -65,7 +66,7 @@ static void input_peek(PDButtons pushed, float crank)
 		else if (pick == app.peek.suggested) pager_accept(p, sel, app.peek.suggest);
 		else pager_reply(p, sel, pick == 0);
 	} else if (pushed & kButtonB) {
-		if (it->finished) pager_reply(p, sel, false);
+		if (it->finished) pager_dismiss(p, sel);
 		else pager_answer(p, sel, false);
 	} else {
 		return;
@@ -100,10 +101,13 @@ static void input_list(PDButtons pushed)
 		// A permission is approved here if all of it is on its row.
 		if (it->finished || is_question(it) || needs_review(it)) open_screen(sel);
 		else pager_answer(p, sel, true);
-	} else if ((pushed & kButtonB) && !it->finished) {
-		pager_answer(p, sel, false);
+	} else if (pushed & kButtonB) {
+		if (it->finished) pager_dismiss(p, sel);
+		else pager_answer(p, sel, false);
 	}
 }
+
+#define CRANK_MOVED 4   // degrees
 
 void input(void)
 {
@@ -114,7 +118,13 @@ void input(void)
 	test_pushed = 0;
 #endif
 	float crank = pd->system->getCrankChange();
-	if (held || pushed || released || crank != 0) {
+	// Out of its dock, the crank's reading wavers by itself. That mustn't keep
+	// the app awake, so only a real turn counts as input.
+	static float turned;
+	turned += crank;
+	bool cranked = turned >= CRANK_MOVED || turned <= -CRANK_MOVED;
+	if (cranked) turned = 0;
+	if (held || pushed || released || cranked) {
 		app.pace.last_input = now();
 		redraw();
 	}

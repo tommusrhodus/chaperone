@@ -78,6 +78,7 @@ typedef struct {
 	int  keys_id;            // an answer in flight, or 0
 	char keys_to[48];        // and the agent it's for
 	char keys_name[96];
+	bool keys_dismiss;       // it was a pager_dismiss
 	int  read_id;
 
 	struct {                 // the answer that waits to be sent, if on
@@ -150,7 +151,11 @@ void pager_pick(pager *p, int index, int from, int to, const char *label);
 // Types "yes" or "no" into the finished agent at index and presses Enter.
 void pager_reply(pager *p, int index, bool yes);
 
-// The same with any text.
+// Marks the finished agent's turn as read, so it leaves the list here and in
+// herdr's other apps. Nothing is typed into the agent.
+void pager_dismiss(pager *p, int index);
+
+// Like pager_reply, with any text.
 void pager_type(pager *p, int index, const char *text);
 
 // Sends what's in the finished agent's input box, its suggested reply

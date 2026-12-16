@@ -16,6 +16,7 @@ static unsigned sys_ms(void) { return fake.ms; }
 static unsigned sys_epoch(unsigned *ms) { if (ms) *ms = fake.ms % 1000; return FAKE_EPOCH + fake.ms / 1000; }
 static float sys_elapsed(void) { return (float)fake.ms / 1000; }
 static float sys_battery(void) { return 4.0f; }
+static float sys_percentage(void) { return 80; }
 static float sys_crank_angle(void) { return 0; }
 static float sys_crank_change(void) { float c = fake.crank; fake.crank = 0; return c; }
 static void sys_accelerometer(float *x, float *y, float *z) { *x = *y = 0; *z = 1; }
@@ -218,6 +219,7 @@ PlaydateAPI *fake_start(void)
 	sys.getSecondsSinceEpoch = sys_epoch;
 	sys.getElapsedTime = sys_elapsed;
 	sys.getBatteryVoltage = sys_battery;
+	sys.getBatteryPercentage = sys_percentage;
 	sys.getCrankAngle = sys_crank_angle;
 	sys.getCrankChange = sys_crank_change;
 	sys.getAccelerometer = sys_accelerometer;

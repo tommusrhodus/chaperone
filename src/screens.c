@@ -166,7 +166,7 @@ static void draw_list(void)
 
 	legend l = { .arrow = 'R', .arrow_does = "Screen" };
 	if (it->answered || is_auth(it)) l.text = "Nothing to answer here";
-	else if (it->finished) l.a = "Reply";
+	else if (it->finished) { l.a = "Reply"; l.b = "Dismiss"; }
 	else if (is_question(it)) { l.a = "Options"; l.b = "Dismiss"; }
 	else { l.a = needs_review(it) ? "Review" : "Approve"; l.b = "Deny"; }
 	draw_footer(l);

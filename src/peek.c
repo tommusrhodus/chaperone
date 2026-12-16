@@ -327,7 +327,7 @@ void peek_draw(void)
 	if (options) {
 		draw_options();
 		l.a = it->finished ? "Send" : "Choose";
-		l.b = it->finished ? "No" : is_question(it) ? "Dismiss" : "Deny";
+		l.b = it->finished || is_question(it) ? "Dismiss" : "Deny";
 	} else if (!it) {
 		draw_panel(FOOT_Y - 24);
 		draw_text(font.small, "Answered somewhere else.", MARGIN, FOOT_Y - 22, kColorBlack);

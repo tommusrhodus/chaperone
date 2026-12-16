@@ -56,13 +56,15 @@ From then on it logs in with that key. To pair again, or with another Mac, choos
 
 The buttons mean the same on every screen. Ⓐ is yes, Ⓑ is no or undo, ▶ opens, ◀ goes back, up and down move, and the crank scrolls.
 
+The bar at the top left is the Playdate's battery. On USB power the system may not update its level until an app starts again.
+
 **The list.** Agents waiting for an answer come first, longest wait first. Then those that need you to sign in at the Mac, finished ones, and the ones you've answered. The black label at the top counts only the first kind.
 
 | Agent | Ⓐ | Ⓑ | ▶ |
 | --- | --- | --- | --- |
 | Asking permission | Approve, or Review | Deny | Open its screen |
 | Asking a question | See the options | Dismiss | Open its screen |
-| Finished a turn | Reply | Nothing | Open its screen |
+| Finished a turn | Reply | Dismiss | Open its screen |
 | Needs a sign-in, or answered | Nothing | Nothing | Open its screen |
 
 Ⓐ says Review, and opens the agent's screen, when the request doesn't fit on its row, was cut short, or isn't a plain "use this tool" request. So nothing is approved from the list unless all of it was there to read.
@@ -71,7 +73,7 @@ The buttons mean the same on every screen. Ⓐ is yes, Ⓑ is no or undo, ▶ op
 
 **An agent's screen.** Its text is at the top, starting at the end, and the options on its menu are below. Up and down move between them, Ⓐ chooses, and Ⓑ denies or dismisses. With no options, up and down scroll.
 
-**A finished agent.** The options are replies: yes, no, the reply in its input box if there is one, and "Type something", which opens the keyboard. Ⓐ sends the one you picked, and Ⓑ says no. Claude Code puts a suggested reply in the input box, and Chaperone sends it as you would at the Mac: Right, then Enter. A draft typed at the Mac looks the same, so it's offered too.
+**A finished agent.** The options are replies: yes, no, the reply in its input box if there is one, and "Type something", which opens the keyboard. Ⓐ sends the one you picked. Ⓑ dismisses it: the turn is marked as read in herdr, so the agent leaves the list, and nothing is sent to it. Claude Code puts a suggested reply in the input box, and Chaperone sends it as you would at the Mac: Right, then Enter. A draft typed at the Mac looks the same, so it's offered too.
 
 An agent's own text is set in Chaperone Mono, a monospaced font, and its screen shows white on black. Characters the font lacks become plain ones (`❯` becomes `>`), or fall back to Roobert.
 
@@ -105,7 +107,7 @@ How the pieces fit:
 
 - **SSH.** Chaperone has its own SSH client, built on [Monocypher](https://monocypher.org). It supports curve25519-sha256 key exchange with strict key exchange, ssh-ed25519 host keys and chacha20-poly1305. It accepts the host key on first use, after you've checked the fingerprint, and refuses any other host key after that.
 - **Random numbers.** The Playdate has no secure random source. At launch and during setup, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool, every frame. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
-- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (replies).
+- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (replies), and dismisses a finished agent with `terminal.label`, which sets herdr's `herdr.seen` label to the turn you've read.
 
 ## Development
 

@@ -369,7 +369,25 @@ int key_mark(char key, int x, int y, LCDColor c)
 
 // ---------------------------------------------------------------- chrome
 
-// Title on the left; on the right, the label and the pill.
+#define BATTERY_W 23
+#define BATTERY_MS 60000   // how often to look again
+
+static void draw_battery(int x, int y)
+{
+	enum { INSIDE = BATTERY_W - 7 };
+	int percent = (int)(pd->system->getBatteryPercentage() + 0.5f);
+#ifdef DEMO
+	percent = 60;   // the Simulator's is always 100
+#endif
+	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	pd->graphics->drawRoundRect(x, y, BATTERY_W - 3, 12, 3, 1, kColorBlack);
+	pd->graphics->fillRect(x + BATTERY_W - 3, y + 4, 2, 4, kColorBlack);
+	int fill = (INSIDE * percent + 99) / 100;   // empty only at 0
+	if (fill > 0) pd->graphics->fillRect(x + 2, y + 2, fill, 8, kColorBlack);
+	redraw_in(BATTERY_MS);
+}
+
+// The battery and the title on the left; on the right, the label and the pill.
 void draw_header(const char *title, const char *label, const char *pill, pill_kind kind)
 {
 	int right = W - MARGIN;
@@ -387,7 +405,9 @@ void draw_header(const char *title, const char *label, const char *pill, pill_ki
 		draw_line(font.tiny, label, right - lw, 6, lw, kColorBlack);
 		lw += 10;
 	}
-	draw_line(font.bold, title, MARGIN, 3, right - lw - MARGIN, kColorBlack);
+	draw_battery(MARGIN, 7);
+	int x = MARGIN + BATTERY_W + 5;
+	draw_line(font.bold, title, x, 3, right - lw - x, kColorBlack);
 	pd->graphics->fillRect(0, HEAD_H - 2, W, 2, kColorBlack);
 }
 

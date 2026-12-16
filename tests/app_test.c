@@ -449,9 +449,24 @@ static void test_replies(void)
 	check(fake_sent(SENT("yes")), "A sends the picked one");
 
 	open_turn("");
+	press(kButtonDown);
+	press(kButtonA);
+	wait_ms(2100);
+	check(fake_sent(SENT("no")), "No is sent only when picked");
+
+#define READ_TURN_3 "\"terminal.label\",\"params\":{\"terminal\":\"t1\",\"labels\":{\"herdr.seen\":\"3\"}}"
+	open_turn("");
+	check(shows("Dismiss"), "B offers to dismiss it");
 	press(kButtonB);
 	wait_ms(2100);
-	check(fake_sent(SENT("no")), "B says no");
+	check(fake_sent(READ_TURN_3) && !ANY_ANSWER(), "which marks the turn as read and types nothing");
+
+	online(done("t1", "write-docs", 3));
+	press(kButtonB);
+	check(shows("Dismissing write-docs") && shows("Undo"), "B on the list dismisses it too");
+	press(kButtonB);
+	wait_ms(3000);
+	check(!fake_sent("terminal.label"), "and can be undone");
 
 	open_turn("push it and open a PR");
 	check(shows("3 push it and open a PR suggested 4 Type something"), "a suggested reply is one of them");
@@ -694,6 +709,14 @@ static void test_power(void)
 	uint32_t from = fake.ms;
 	while (fake.fps > 1 && fake.ms - from < 15000) frame();
 	check(fake.fps == 1, "untouched for 10 s, it drops to 1 frame a second");
+	press(kButtonUp);
+	from = fake.ms;
+	for (int i = 0; fake.fps > 1 && fake.ms - from < 15000; i++) { fake.crank = i % 2 ? 0.4f : -0.4f; frame(); }
+	check(fake.fps == 1, "and a crank that only wavers doesn't stop it");
+	fake.crank = 10;
+	frame();
+	check(fake.fps > 1, "but turning it wakes it");
+	while (fake.fps > 1) frame();
 	int draws = fake.draws, writes = fake.writes;
 	for (int s = 0; s < 120; s++) {
 		if (s % 15 == 0) fake_ssh_data(1, "{\"method\":\"heartbeat\"}\n");

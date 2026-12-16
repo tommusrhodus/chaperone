@@ -8,6 +8,8 @@
 #include "hex.h"
 #include "menu.h"
 
+#define READ_LABEL "herdr.seen"   // herdr keeps the last turn that was read here
+
 // ---------------------------------------------------------------- JSON helpers
 
 typedef struct {
@@ -263,6 +265,7 @@ void pager_flush(pager *p)
 	p->held.on = false;
 	snprintf(p->keys_to, sizeof p->keys_to, "%s", p->held.to);
 	snprintf(p->keys_name, sizeof p->keys_name, "%s", it ? pager_name(it) : p->held.to);
+	p->keys_dismiss = !strcmp(p->held.method, "terminal.label");
 	p->keys_id = request(p, p->held.method, p->held.params);
 	sort_list(p);
 }
@@ -331,6 +334,16 @@ void pager_reply(pager *p, int index, bool yes)
 	if (!it || !it->finished) return;
 	answer(p, it, "terminal.send", "text", yes ? "\"yes\"" : "\"no\"");
 	set_note(p, yes ? NOTE_YES : NOTE_NO, "Saying %s: %s", yes ? "yes" : "no", pager_name(it));
+}
+
+void pager_dismiss(pager *p, int index)
+{
+	pager_item *it = waiting(p, index);
+	if (!it || !it->finished) return;
+	char labels[64];
+	snprintf(labels, sizeof labels, "{\"" READ_LABEL "\":\"%llu\"}", (unsigned long long)it->turn);
+	answer(p, it, "terminal.label", "labels", labels);
+	set_note(p, NOTE_NO, "Dismissing %s", pager_name(it));
 }
 
 void pager_type(pager *p, int index, const char *text)
@@ -436,7 +449,7 @@ static bool waits(const doc *d, int j, int state, uint64_t turn, bool *finished)
 	int parent = get(d, j, "parent");   // a helper: the agent that started it answers it
 	if (parent >= 0 && d->t[parent].type == JSMN_STRING) return false;
 	char seen[24];
-	get_text(d, get(d, get(d, j, "labels"), "herdr.seen"), seen, sizeof seen);
+	get_text(d, get(d, get(d, j, "labels"), READ_LABEL), seen, sizeof seen);
 	uint64_t read = 0;
 	for (const char *c = seen; *c >= '0' && *c <= '9'; c++) read = read * 10 + (uint64_t)(*c - '0');
 	return turn > read;
@@ -535,6 +548,9 @@ static void on_line(pager *p, const char *js, size_t len)
 			else set_note(p, NOTE_BAD, "Not sent: %s", text);
 			pager_item *it = find(p, p->keys_to);
 			if (it) { it->answered = false; sort_list(p); }   // so it can be answered again
+		} else if (p->keys_dismiss) {
+			set_note(p, NOTE_YES, "Dismissed %s", p->keys_name);
+			p->list_wanted = true;
 		} else {
 			set_note(p, NOTE_YES, "Sent");
 		}
