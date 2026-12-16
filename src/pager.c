@@ -157,13 +157,19 @@ static int request(pager *p, const char *method, const char *params)
 	return id;
 }
 
-#define LIST_EVERY_MS 2000
+#define LIST_EVERY_MS 2000   // without events: how often to ask
+#define LIST_GAP_MS   1000   // with events: the least time between two asks
 
-void pager_tick(pager *p, uint32_t now_ms)
+void pager_tick(pager *p, uint32_t now_ms, bool watching)
 {
+	watching = watching && !p->watch_refused;
+	if (watching != p->watching) p->list_wanted = true;   // catch up whenever events start or stop
+	p->watching = watching;
 	if (p->list_id || (int32_t)(now_ms - p->list_due_ms) < 0) return;
+	if (watching && !p->list_wanted) return;
+	p->list_wanted = false;
 	p->list_id = request(p, "terminal.list", "{}");
-	p->list_due_ms = now_ms + LIST_EVERY_MS;
+	p->list_due_ms = now_ms + (watching ? LIST_GAP_MS : LIST_EVERY_MS);
 }
 
 void pager_init(pager *p, pager_send_fn send, void *ctx)
@@ -226,6 +232,21 @@ void pager_reply(pager *p, int index, const char *text)
 	it->answered = true;
 	char note[200];
 	snprintf(note, sizeof note, "Saying %s: %s", text, it->title[0] ? it->title : it->address);
+	set_note(p, note);
+}
+
+void pager_accept(pager *p, int index, const char *text)
+{
+	if (index < 0 || index >= p->count) return;
+	pager_item *it = &p->items[index];
+	if (it->answered || !it->finished) return;
+	char addr[100], params[200];
+	escape(addr, sizeof addr, it->address);
+	snprintf(params, sizeof params, "{\"terminal\":\"%s\",\"keys\":[\"right\",\"enter\"]}", addr);
+	p->keys_id = request(p, "terminal.keys", params);
+	it->answered = true;
+	char note[200];
+	snprintf(note, sizeof note, "Sending: %s", text);
 	set_note(p, note);
 }
 
@@ -355,6 +376,80 @@ bool pager_find_options(const char *screen, pager_options *o)
 	return true;
 }
 
+// A line of nothing but box-drawing ─ (ten or more), blanks aside.
+static bool rule_line(const char *s, const char *e)
+{
+	while (s < e && *s == ' ') s++;
+	while (e > s && (e[-1] == ' ' || e[-1] == '\r')) e--;
+	int n = 0;
+	for (; e - s >= 3; s += 3, n++)
+		if (memcmp(s, "\xE2\x94\x80", 3) != 0) return false;
+	return s == e && n >= 10;
+}
+
+static const char *skip_blanks(const char *s, const char *e)   // spaces, tabs, no-break spaces
+{
+	for (;;) {
+		if (s < e && (*s == ' ' || *s == '\t')) s++;
+		else if (e - s >= 2 && (unsigned char)s[0] == 0xC2 && (unsigned char)s[1] == 0xA0) s += 2;
+		else return s;
+	}
+}
+
+#define BOX_BELOW 8    // most lines under the input box (status lines)
+#define BOX_LINES 12   // most lines inside it
+
+bool pager_find_suggestion(const char *screen, char *out, size_t cap, size_t *start)
+{
+	out[0] = 0;
+	*start = 0;
+
+	// The bottom lines, bottom first.
+	enum { N = BOX_BELOW + BOX_LINES + 2 };
+	const char *ls[N], *le[N];
+	int n = 0;
+	const char *e = screen + strlen(screen);
+	if (e > screen && e[-1] == '\n') e--;
+	while (n < N) {
+		const char *s = e;
+		while (s > screen && s[-1] != '\n') s--;
+		ls[n] = s;
+		le[n] = e;
+		n++;
+		if (s == screen) break;
+		e = s - 1;
+	}
+
+	// The box: a rule near the bottom, and the rule above it.
+	int bottom = -1, top = -1;
+	for (int i = 0; i < n && i <= BOX_BELOW && bottom < 0; i++)
+		if (rule_line(ls[i], le[i])) bottom = i;
+	for (int i = bottom + 1; bottom >= 0 && i < n && i <= bottom + BOX_LINES + 1 && top < 0; i++)
+		if (rule_line(ls[i], le[i])) top = i;
+	if (top < 0 || top == bottom + 1) return false;
+
+	// Its first line starts with the prompt.
+	const char *s = skip_blanks(ls[top - 1], le[top - 1]);
+	if (le[top - 1] - s >= 3 && !memcmp(s, "\xE2\x9D\xAF", 3)) s += 3;
+	else if (s < le[top - 1] && *s == '>') s++;
+	else return false;
+
+	// The text, with wrapped lines joined by a space.
+	size_t o = 0;
+	for (int i = top - 1; i > bottom && o + 1 < cap; i--) {
+		const char *a = skip_blanks(i == top - 1 ? s : ls[i], le[i]), *b = le[i];
+		while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r')) b--;
+		if (a == b) continue;
+		if (o > 0) out[o++] = ' ';
+		copy_label(out + o, cap - o, a, b);
+		o += strlen(out + o);
+	}
+	out[o] = 0;
+	if (o == 0) return false;
+	*start = (size_t)(ls[top] - screen);
+	return true;
+}
+
 void pager_read_screen(pager *p, int index)
 {
 	if (index < 0 || index >= p->count) return;
@@ -470,6 +565,66 @@ static void on_line(pager *p, const char *js, size_t len)
 	} else if (error >= 0) {
 		get_text(&d, get(&d, error, "message"), text, sizeof text);
 		set_note(p, text);
+	}
+}
+
+// Whether the terminal named by the string at token i is in the list.
+static bool listed(const pager *p, const doc *d, int i)
+{
+	if (i < 0 || d->t[i].type != JSMN_STRING) return false;
+	size_t n = (size_t)(d->t[i].end - d->t[i].start);
+	for (int k = 0; k < p->count; k++)
+		if (strlen(p->items[k].address) == n && !memcmp(p->items[k].address, d->js + d->t[i].start, n)) return true;
+	return false;
+}
+
+// One line from the watch channel: the subscription's answer, an event, a
+// heartbeat, or `missed`. Anything that may change the list asks for it.
+static void on_watch_line(pager *p, const char *js, size_t len)
+{
+	jsmn_parser jp;
+	jsmn_init(&jp);
+	int count = jsmn_parse(&jp, js, len, p->tokens, PAGER_MAX_TOKENS);
+	if (count < 1) { p->list_wanted = true; return; }
+	doc d = { js, p->tokens, count };
+	if (d.t[0].type != JSMN_OBJECT) return;
+
+	int method = get(&d, 0, "method");
+	if (method < 0) {   // the answer to events.subscribe
+		if (get(&d, 0, "error") >= 0) p->watch_refused = true;
+		p->list_wanted = true;
+		return;
+	}
+	if (tok_is(&d, method, "heartbeat")) return;
+	if (tok_is(&d, method, "event")) {
+		int params = get(&d, 0, "params");
+		int type = get(&d, params, "type"), term = get(&d, params, "terminal");
+		if (tok_is(&d, type, "size") || tok_is(&d, type, "doc") || tok_is(&d, type, "keep")) return;
+		// A working agent that isn't listed stays off the list; so does a
+		// new title for one that isn't listed.
+		if (tok_is(&d, type, "status")) {
+			int state = get(&d, get(&d, get(&d, params, "data"), "status"), "state");
+			if (tok_is(&d, state, "working") && !listed(p, &d, term)) return;
+		}
+		if (tok_is(&d, type, "title") && !listed(p, &d, term)) return;
+	}
+	p->list_wanted = true;   // `missed`, or an event that matters
+}
+
+void pager_watch_data(pager *p, const uint8_t *data, size_t size)
+{
+	for (size_t i = 0; i < size; i++) {
+		char c = (char)data[i];
+		if (c == '\n') {
+			if (p->watch_too_long) p->list_wanted = true;   // too long to read: ask anyway
+			else if (p->watch_len > 0) on_watch_line(p, p->watch_line, p->watch_len);
+			p->watch_len = 0;
+			p->watch_too_long = false;
+		} else if (p->watch_len < sizeof p->watch_line) {
+			p->watch_line[p->watch_len++] = c;
+		} else {
+			p->watch_too_long = true;
+		}
 	}
 }
 

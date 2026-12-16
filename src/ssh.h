@@ -1,5 +1,7 @@
 // A minimal SSH-2 client: just enough to log in with one Ed25519 key and
-// run one command, then pass bytes to and from it.
+// run one command, then pass bytes to and from it. Optionally it runs the
+// same command a second time on a second channel, sends it one line, and
+// only listens to it after that (the "watch" channel).
 //
 // It speaks exactly one set of algorithms, which OpenSSH 9.6 and later offer:
 //   key exchange  curve25519-sha256 with strict KEX (kex-strict-c-v00@openssh.com)
@@ -36,7 +38,22 @@ typedef struct {
 	void         *random_ctx;
 	ssh_data_fn   on_data;         // the command's standard output
 	void         *data_ctx;
+	// The watch channel, if both are set: once the command runs, it's started
+	// again on a second channel and sent watch_input; that copy's output goes
+	// to on_watch (with data_ctx). If the server refuses or ends it, the first
+	// channel carries on.
+	const char   *watch_input;
+	ssh_data_fn   on_watch;
 } ssh_config;
+
+typedef enum {
+	WATCH_OFF,      // not asked for, or not started yet
+	WATCH_OPENING,  // waiting for the second channel
+	WATCH_EXEC,     // waiting for its command to start
+	WATCH_STARTING, // running; waiting for room to send watch_input
+	WATCH_ON,       // running; watch_input was sent
+	WATCH_ENDED,    // refused or closed
+} ssh_watch_state;
 
 typedef enum {
 	SSH_VERSION,   // waiting for the server's version line
@@ -97,6 +114,14 @@ typedef struct {
 	uint8_t  scratch[9 + 8192];  // one outgoing data packet's payload
 	bool     close_sent;
 	int      exit_status;      // -1 until the server reports it
+
+	// The watch channel: our id for it is 1
+	ssh_watch_state watch;
+	uint32_t watch_remote;
+	uint32_t watch_send_window;
+	uint32_t watch_max_packet;
+	uint32_t watch_recv_window;
+	bool     watch_close_sent;
 } ssh_client;
 
 // Starts the connection: queues our version line and KEXINIT.
@@ -116,6 +141,9 @@ void ssh_output_done(ssh_client *s, size_t size);
 // Queues bytes for the command's standard input. Returns 0, or -1 when
 // the channel is not open or its queue is full.
 int ssh_send(ssh_client *s, const uint8_t *data, size_t size);
+
+// True while the watch channel runs and the first channel is open.
+bool ssh_watching(const ssh_client *s);
 
 // Sends an empty message so the link doesn't look idle (once keys are set).
 int ssh_keepalive(ssh_client *s);

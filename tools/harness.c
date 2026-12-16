@@ -9,8 +9,12 @@
 //       Actions at T seconds name a listed terminal's address: aADDR
 //       approves it, dADDR denies it, rADDR prints its screen, pNADDR picks
 //       option N from the menu on the screen last read, yADDR and nADDR
-//       reply yes or no to a finished agent.
-//       Example: 3:rt1s 4:at1s 15:dt1s 20:rt1w 22:p3t1w 30:yt1v
+//       reply yes or no to a finished agent, sADDR sends the suggested reply
+//       in the input box on the screen last read.
+//       Example: 3:rt1s 4:at1s 15:dt1s 20:rt1w 22:p3t1w 30:yt1v 35:st1v
+//       Events come on a second channel, as on the Playdate; with
+//       HARNESS_POLL set it polls the list instead. Each list request and
+//       each line on the watch channel is counted and printed at the end.
 //
 //   harness <config.txt> <seconds> --pair <keys file> [--password]
 //       Runs first-time setup: accepts the host key after printing its
@@ -36,16 +40,25 @@ static ssh_client s;
 static pager pg;
 static pairing pr;
 static bool pager_mode, pair_mode;
+static int lists_asked, watch_lines;
 
 static void mac_random(void *ctx, uint8_t *out, size_t n) { (void)ctx; arc4random_buf(out, n); }
 
 static void on_data(void *ctx, const uint8_t *d, size_t n)
 {
 	(void)ctx;
-	if (getenv("HARNESS_DEBUG")) fprintf(stderr, "[data %zu: %.80s]\n", n, (const char *)d);
+	if (getenv("HARNESS_DEBUG")) fprintf(stderr, "[data %zu: %.*s]\n", n, (int)(n < 80 ? n : 80), (const char *)d);
 	if (pair_mode) { fwrite(d, 1, n, stdout); fflush(stdout); pair_data(&pr, d, n); }
 	else if (pager_mode) pager_data(&pg, d, n);
 	else { fwrite(d, 1, n, stdout); fflush(stdout); }
+}
+
+static void on_watch(void *ctx, const uint8_t *d, size_t n)
+{
+	(void)ctx;
+	for (size_t i = 0; i < n; i++) watch_lines += d[i] == '\n';
+	if (getenv("HARNESS_DEBUG")) fprintf(stderr, "[watch %zu: %.*s]\n", n, (int)(n < 80 ? n : 80), (const char *)d);
+	pager_watch_data(&pg, d, n);
 }
 
 static void pair_send(void *ctx, const char *d, size_t n)
@@ -121,6 +134,10 @@ int main(int argc, char **argv)
 	ssh_config sc = { .user = cfg.user, .command = cfg.command, .random = mac_random, .on_data = on_data };
 	memcpy(sc.host_key, cfg.host_key, 32);
 	memcpy(sc.client_seed, cfg.key, 32);
+	if (pager_mode && !getenv("HARNESS_POLL")) {
+		sc.watch_input = PAGER_WATCH_REQUEST;
+		sc.on_watch = on_watch;
+	}
 	if (pair_mode) {
 		sc.command = command;
 		sc.trust_first_key = true;
@@ -175,7 +192,9 @@ int main(int argc, char **argv)
 		}
 
 		// Pager mode: print changes, run due actions.
-		pager_tick(&pg, (uint32_t)((now() - start) * 1000));
+		bool was_asking = pg.list_id != 0;
+		pager_tick(&pg, (uint32_t)((now() - start) * 1000), ssh_watching(&s));
+		if (!was_asking && pg.list_id != 0) lists_asked++;
 		char list[4096];
 		size_t at = 0;
 		at += (size_t)snprintf(list + at, sizeof list - at, "%d/%d", pg.count, pg.agents);
@@ -211,6 +230,12 @@ int main(int argc, char **argv)
 				else if (idx >= 0 && colon[1] == 'r') pager_read_screen(&pg, idx);
 				else if (idx >= 0 && colon[1] == 'y') pager_reply(&pg, idx, "yes");
 				else if (idx >= 0 && colon[1] == 'n') pager_reply(&pg, idx, "no");
+				else if (idx >= 0 && colon[1] == 's') {
+					char text[PAGER_SUGGESTION];
+					size_t at;
+					if (!pager_find_suggestion(pg.screen, text, sizeof text, &at)) printf("  no suggestion on the screen last read\n");
+					else { printf("  suggestion: %s\n", text); pager_accept(&pg, idx, text); }
+				}
 				else if (idx >= 0 && colon[1] == 'p') {
 					pager_options o;
 					if (!pager_find_options(pg.screen, &o)) printf("  no menu on the screen last read\n");
@@ -244,6 +269,11 @@ int main(int argc, char **argv)
 			printf("--- setup did not finish: %s\n", pr.error[0] ? pr.error : "no OK from the Mac");
 		}
 		pair_wipe(&pr);
+	}
+	if (pager_mode) {
+		static const char *watch_names[] = { "off", "opening", "exec", "starting", "on", "ended" };
+		fprintf(stderr, "[watch channel %s; %d list requests, %d watch lines in %.0f s]\n", watch_names[s.watch],
+		        lists_asked, watch_lines, now() - start);
 	}
 	bool failed = s.state == SSH_FAILED;
 	if (failed) fprintf(stderr, "[failed: %s]\n", s.error);

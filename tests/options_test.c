@@ -1,4 +1,5 @@
-// Checks pager_find_options against the menus Claude Code draws.
+// Checks pager_find_options against the menus Claude Code draws, and
+// pager_find_suggestion against its input box.
 //   cc -std=c11 -Wall -Wextra -Isrc -Ivendor/jsmn tests/options_test.c src/pager.c -o /tmp/options_test && /tmp/options_test
 #include "pager.h"
 
@@ -22,6 +23,20 @@ static void expect(const char *name, const char *screen, int count, int cursor, 
 		failures++;
 		printf("     found=%d count=%d cursor=%d first='%s' last='%s' start='%.20s'\n", found, o.count, o.cursor,
 		       o.count ? o.label[0] : "", o.count ? o.label[o.count - 1] : "", screen + o.start);
+	}
+}
+
+static void suggestion(const char *name, const char *screen, const char *want, const char *starts_with)
+{
+	char out[PAGER_SUGGESTION];
+	size_t start;
+	bool found = pager_find_suggestion(screen, out, sizeof out, &start);
+	bool ok = want ? found && !strcmp(out, want) && !strncmp(screen + start, starts_with, strlen(starts_with))
+	               : !found;
+	printf("%s %s\n", ok ? "ok  " : "FAIL", name);
+	if (!ok) {
+		failures++;
+		printf("     found=%d text='%s' start='%.40s'\n", found, out, found ? screen + start : "");
 	}
 }
 
@@ -63,6 +78,20 @@ int main(void)
 	for (int i = 0; i < 600; i++) n += (size_t)snprintf(big + n, sizeof big - n, "line %d\n", i);
 	snprintf(big + n, sizeof big - n, "❯ 1. Yes\n  2. No\n");
 	expect("menu under 600 lines of history", big, 2, 0, "Yes", "No", "❯ 1. Yes");
+
+	// Claude Code's input box: rules of ─ around "❯" and a no-break space.
+#define RULE "──────────────────────────────\n"
+#define BELOW "  Model: Example | Ctx: 1k\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+	suggestion("suggested reply", "Done. Want me to open the PR?\n\n" RULE "❯ open the pr please\n" RULE BELOW,
+	           "open the pr please", RULE "❯");
+	suggestion("empty box", "Done.\n" RULE "❯ \n" RULE BELOW, NULL, NULL);
+	suggestion("plain space, wrapped onto two lines",
+	           "Done.\n" RULE "❯ write the tests for the\n  parser next\n" RULE BELOW, "write the tests for the parser next",
+	           RULE "❯ write");
+	suggestion("text above the box doesn't count", "❯ not this\n" RULE "❯ \n" RULE, NULL, NULL);
+	suggestion("no box", "Just some output\n❯ 1. Yes\n  2. No\n", NULL, NULL);
+	suggestion("a box but no prompt", RULE "  Some panel\n" RULE, NULL, NULL);
+	suggestion("no trailing newline", RULE "❯ yes\n" RULE "  Model: Example", "yes", RULE "❯");
 
 	printf("%s\n", failures ? "FAILED" : "all passed");
 	return failures != 0;

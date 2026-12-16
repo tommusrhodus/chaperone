@@ -81,6 +81,16 @@ static const char demo_finished_screen[] =
 	"────────────────────────────────────────────────────────────\n"
 	"  ⏵⏵ auto mode on (shift+tab to cycle)\n";
 
+static const char demo_suggest_screen[] =
+	"⏺ The toggle’s in and saves the choice to the theme store — café-safe. The settings tests pass.\n"
+	"\n"
+	"  Want me to commit this and open a pull request?\n"
+	"\n"
+	"────────────────────────────────────────────────────────────\n"
+	"❯\u00a0commit it and open the pull request\n"
+	"────────────────────────────────────────────────────────────\n"
+	"  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+
 static void demo_reset(void)
 {
 	app.phase = SETUP;
@@ -336,6 +346,14 @@ static void s_peek_question_moved(void)
 static void s_finished(void) { demo_many(); snprintf(app.selected, sizeof app.selected, "t7"); }
 static void s_peek_finished(void) { demo_peek_of("t7", demo_finished_screen, -1); }
 static void s_peek_finished_top(void) { demo_peek_of("t7", demo_finished_screen, 0); }
+static void s_peek_suggestion(void) { demo_peek_of("t7", demo_suggest_screen, -1); }
+static void s_toast_send(void)
+{
+	demo_many();
+	snprintf(app.selected, sizeof app.selected, "t7");
+	app.pg->items[6].answered = true;
+	demo_note("Sending: commit it and open the pull request");
+}
 static void s_toast_yes(void)
 {
 	demo_many();
@@ -386,6 +404,8 @@ static const struct { const char *name; void (*set)(void); } demo_steps[] = {
 	{ "peek-question-moved", s_peek_question_moved },
 	{ "peek-finished", s_peek_finished },
 	{ "peek-finished-top", s_peek_finished_top },
+	{ "peek-suggestion", s_peek_suggestion },
+	{ "toast-send", s_toast_send },
 	{ "peek-moved-on", s_peek_gone },
 	{ "launcher-card", s_card },
 	{ "launcher-icon", s_icon },

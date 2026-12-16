@@ -7,7 +7,7 @@ Chaperone connects to herdr on your Mac over SSH and lists the agents that need 
 - agents stopped at a prompt: a permission request, a question, or a sign-in
 - agents that finished a turn you haven't read yet, such as an agent in auto mode asking "Want me to push this?"
 
-From the Playdate you can approve or deny a request, pick one of a question's options, or reply yes or no to an agent that has finished.
+From the Playdate you can approve or deny a request, pick one of a question's options, or reply to an agent that has finished: yes, no, or the reply Claude Code suggests.
 
 Chaperone isn't made by Panic or by herdr's authors.
 
@@ -64,9 +64,13 @@ From then on it logs in with that key. To pair again, choose "set up again" from
 
 **Options.** The question shows at the top and its options below. Up and down move, Ⓐ chooses, Ⓑ dismisses or denies, and ◀ goes back. The crank scrolls the question.
 
-**A finished agent.** Its last reply shows, starting at the end. Ⓐ replies "yes", Ⓑ replies "no", ◀ goes back, and the crank scrolls.
+**A finished agent.** Its last reply shows, starting at the end. Ⓐ replies "yes", Ⓑ replies "no", ◀ goes back, and the crank scrolls. If its input box holds a suggested reply, the suggestion shows as a highlighted line under the reply, and ▶ sends it: Chaperone presses Right, then Enter, as you would at the Mac. A draft typed at the Mac looks the same to Chaperone, so ▶ sends that instead.
+
+An agent's own text is set in Chaperone Mono, a monospaced font, and its screen shows white on black. Characters the font lacks become plain ones (`❯` becomes `>`), or fall back to Roobert.
 
 An agent leaves the list when it starts working again, or once herdr marks its turn as read.
+
+**Saving power.** After 10 seconds with nothing pressed, Chaperone draws one frame a second. The next press wakes it, so that press can take up to a second to register.
 
 ## Security
 
@@ -76,7 +80,7 @@ Chaperone's key can do one thing on your Mac: run `hc connect`. Setup adds it to
 restrict,command="/path/to/hc connect" ssh-ed25519 AAAA... chaperone
 ```
 
-`restrict` turns off every kind of forwarding, and terminals. `command=` means the key can't run anything else.
+`restrict` turns off every kind of forwarding, and terminals. `command=` means the key can't run anything else: both of Chaperone's SSH channels run that same command.
 
 But `hc connect` can answer your agents, and an agent can run commands. Treat the Playdate as a key to your Mac:
 
@@ -88,7 +92,7 @@ How the pieces fit:
 
 - **SSH.** Chaperone has its own SSH client, built on [Monocypher](https://monocypher.org). It supports curve25519-sha256 key exchange with strict key exchange, ssh-ed25519 host keys and chacha20-poly1305. It accepts the host key on first use, after you've checked the fingerprint, and refuses any other host key after that.
 - **Random numbers.** The Playdate has no secure random source. Every frame, Chaperone mixes the clocks, battery voltage, crank angle, accelerometer and buttons into a pool. During setup, it combines that pool with 32 random bytes from the Mac. After that it advances a saved seed on each launch.
-- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. It asks for the terminal list every 2 seconds. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (yes or no).
+- **herdr.** Chaperone speaks JSON-RPC to `hc connect`. A second `hc connect`, on a second channel of the same SSH connection, runs `events.subscribe`, so herdr tells Chaperone as soon as an agent changes, and Chaperone then reads the terminal list. A subscribed connection carries nothing else, which is why it needs its own channel. If that channel can't start, Chaperone asks for the list every 2 seconds instead. It answers with `terminal.keys` (Enter, Esc, arrow keys) and `terminal.send` (yes or no).
 
 ## Development
 
@@ -99,8 +103,8 @@ How the pieces fit:
   cc -std=c11 -Isrc tests/sha256_test.c src/sha256.c -o sha256_test && ./sha256_test
   ```
 
-  The first checks how option lists are read off an agent's screen. The second checks SHA-256.
-- `tools/harness.c` runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick and reply actions. Usage is at the top of the file. Build it with:
+  The first checks how option lists and the input box are read off an agent's screen. The second checks SHA-256.
+- `tools/harness.c` runs the SSH and pager code on the Mac against a real `hc connect`, with scripted approve, deny, pick, reply and send-suggestion actions. It gets events on a second channel, as the Playdate does, and counts its list requests. Set `HARNESS_POLL=1` to poll instead. Usage is at the top of the file. Build it with:
 
   ```sh
   cc -std=c11 -Isrc -Ivendor/monocypher -Ivendor/jsmn tools/harness.c src/ssh.c src/sha256.c src/config.c \
@@ -115,7 +119,8 @@ How the pieces fit:
 
 - [Monocypher](https://monocypher.org) 4.0.2, in `vendor/monocypher`: BSD 2-clause or CC0, your choice (see `LICENCE.md` there).
 - [jsmn](https://github.com/zserge/jsmn), in `vendor/jsmn`: MIT (see `LICENSE` there).
+- Chaperone Mono, in `fonts`: Terminus Font 18 Bold by Dimitar Toshkov Zhekov, converted to the Playdate's format by `tools/bdf2pd.py`. It is under the SIL Open Font License 1.1 (see `fonts/OFL.txt`), and goes into the app with that licence. The licence reserves the name Terminus Font, so the converted font has its own name.
 
 ## Licence
 
-Chaperone is released under the MIT licence: see `LICENSE`. The third-party code above keeps its own licences.
+Chaperone is released under the MIT licence: see `LICENSE`. The third-party code and font above keep their own licences.

@@ -34,4 +34,12 @@ Source/fonts/%: $(FONT_SRC)/%
 	@mkdir -p Source/fonts
 	cp "$<" "$@"
 
-all device simulator pdx: $(FONTS)
+# Agents' text is in Chaperone Mono: Terminus Font 18 Bold, converted by
+# tools/bdf2pd.py. Its licence (fonts/OFL.txt) goes into the app with it.
+MONO = Source/fonts/chaperone-mono-18b.fnt Source/fonts/chaperone-mono-18b-table-10-18.png Source/fonts/OFL.txt
+
+Source/fonts/%: fonts/%
+	@mkdir -p Source/fonts
+	cp "$<" "$@"
+
+all device simulator pdx: $(FONTS) $(MONO)

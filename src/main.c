@@ -24,7 +24,11 @@
 #define W 400
 #define H 240
 #define RETRY_MS     5000
-#define SILENCE_MS  20000   // the list is asked for every 2 s, so this means trouble
+#define SILENCE_MS  40000   // events send a heartbeat every 15 s, so this means trouble
+#define ACTIVE_FPS  20
+#define IDLE_FPS    1       // after IDLE_MS with nothing pressed, on the list or a screen
+#define IDLE_MS     10000
+#define KEEPALIVE_MS 20000  // the SDK turns Wi-Fi off after 30 s idle
 #define NOTE_MS      3000
 
 typedef enum { SETUP, BROKEN, ASKING, OPENING, RUNNING, DOWN } phase;
@@ -79,11 +83,16 @@ static struct {
 	int  pick;                // the highlighted option
 	int  opt_top;             // first option shown
 	float crank;
+	char   suggest[PAGER_SUGGESTION];  // a finished agent's suggested reply, or ""
+	size_t suggest_start;              // where its input box starts on the screen
+
+	uint32_t last_input;      // the last press or turn of the crank
+	bool     idle;            // running at IDLE_FPS
 
 	int      note_serial;
 	uint32_t note_until;
 
-	LCDFont  *bold, *small, *tiny, *big, *mono;
+	LCDFont  *bold, *small, *tiny, *big, *mono, *fp;   // mono: agent text; fp: the fingerprint
 	LCDBitmap *fp_line;       // one line of the fingerprint, drawn at 2x
 } app;
 
@@ -198,7 +207,11 @@ static const char *net_error(PDNetErr e)
 	case NET_NOT_CONNECTED_TO_AP: return "not on Wi-Fi";
 	case NET_CONNECTION_CLOSED: return "connection closed";
 	case NET_READ_TIMEOUT: case NET_WRITE_TIMEOUT: return "timed out";
-	default: return "network error";
+	default: {
+		static char text[32];   // the number, since the SDK's header and docs disagree on some
+		snprintf(text, sizeof text, "network error %d", (int)e);
+		return text;
+	}
 	}
 }
 
@@ -317,6 +330,12 @@ static void ssh_data(void *ctx, const uint8_t *data, size_t size)
 	else pager_data(app.pg, data, size);
 }
 
+static void ssh_watch(void *ctx, const uint8_t *data, size_t size)
+{
+	(void)ctx;
+	pager_watch_data(app.pg, data, size);
+}
+
 static void start_ssh(void)
 {
 	ssh_config sc = { .user = app.cfg.user, .command = app.cfg.command,
@@ -328,6 +347,9 @@ static void start_ssh(void)
 		sc.command = app.command;
 		sc.password = app.password;
 		sc.trust_first_key = true;
+	} else {
+		sc.watch_input = PAGER_WATCH_REQUEST;   // a second hc connect, for events
+		sc.on_watch = ssh_watch;
 	}
 	say("ssh_start");
 	ssh_start(app.ssh, &sc);
@@ -388,7 +410,14 @@ static void pump(void)
 		pager_start(app.pg);
 		app.pager_started = true;
 	}
-	if (app.pager_started) pager_tick(app.pg, now());
+	if (app.pager_started) pager_tick(app.pg, now(), ssh_watching(app.ssh));
+
+	// With events, Chaperone may send nothing for minutes, and the Playdate
+	// turns Wi-Fi off after 30 s idle: an empty SSH message now and then.
+	if (app.pager_started && ssh_watching(app.ssh) && (int32_t)(now() - app.last_keepalive) > KEEPALIVE_MS) {
+		ssh_keepalive(app.ssh);
+		app.last_keepalive = now();
+	}
 
 	size_t out_len;
 	const uint8_t *out = ssh_output(app.ssh, &out_len);
@@ -483,9 +512,44 @@ static size_t byte_at(const char *s, size_t n)
 	return i;
 }
 
+static uint32_t utf8_next(const char **p);
+
+static bool has_glyph(LCDFont *f, uint32_t c)
+{
+	LCDFontPage *page = pd->graphics->getFontPage(f, c);
+	return page && pd->graphics->getPageGlyph(page, c, NULL, NULL);
+}
+
+// Agent text is set in the mono font, and a character it lacks falls back
+// to Roobert. A run: characters from s that the mono font all has, or all
+// lacks, up to cps of them.
+static bool in_mono(const char *s)
+{
+	if ((unsigned char)*s < 0x80) return true;
+	const char *q = s;
+	return has_glyph(app.mono, utf8_next(&q));
+}
+
+static size_t run_of(const char *s, size_t cps, bool *mono)
+{
+	*mono = in_mono(s);
+	size_t n = 0;
+	for (const char *q = s; n < cps && in_mono(q) == *mono; n++) q += byte_at(q, 1);
+	return n;
+}
+
 static int text_width(LCDFont *f, const char *s, size_t cps)
 {
-	return pd->graphics->getTextWidth(f, s, cps, kUTF8Encoding, 0);
+	if (f != app.mono) return pd->graphics->getTextWidth(f, s, cps, kUTF8Encoding, 0);
+	int w = 0;
+	while (cps > 0) {
+		bool mono;
+		size_t n = run_of(s, cps, &mono);
+		w += pd->graphics->getTextWidth(mono ? app.mono : app.small, s, n, kUTF8Encoding, 0);
+		s += byte_at(s, n);
+		cps -= n;
+	}
+	return w;
 }
 
 static int width_of(LCDFont *f, const char *s)
@@ -512,9 +576,17 @@ static void ink(LCDColor c)
 
 static void draw_cps(LCDFont *f, const char *s, size_t cps, int x, int y, LCDColor c)
 {
-	pd->graphics->setFont(f);
 	ink(c);
-	pd->graphics->drawText(s, cps, kUTF8Encoding, x, y);
+	while (cps > 0) {
+		bool mono = true;
+		size_t n = f == app.mono ? run_of(s, cps, &mono) : cps;
+		LCDFont *run = mono ? f : app.small;
+		pd->graphics->setFont(run);
+		pd->graphics->drawText(s, n, kUTF8Encoding, x, y);
+		x += pd->graphics->getTextWidth(run, s, n, kUTF8Encoding, 0);
+		s += byte_at(s, n);
+		cps -= n;
+	}
 	pd->graphics->setDrawMode(kDrawModeCopy);
 }
 
@@ -536,10 +608,12 @@ static int draw_line(LCDFont *f, const char *text, int x, int y, int width, LCDC
 		draw_cps(f, s, cps, x, y, c);
 		return w;
 	}
-	int dots = text_width(f, "…", 1);
+	const char *ell = "…";
+	size_t ell_cps = codepoints(ell);
+	int dots = text_width(f, ell, ell_cps);
 	size_t n = fit(f, s, cps, width - dots);
 	draw_cps(f, s, n, x, y, c);
-	draw_cps(f, "…", 1, x + text_width(f, s, n), y, c);
+	draw_cps(f, ell, ell_cps, x + text_width(f, s, n), y, c);
 	return text_width(f, s, n) + dots;
 }
 
@@ -594,7 +668,8 @@ static int wrap(LCDFont *f, const char *s, int w, span *out, int max, bool *cut)
 
 static int pitch_of(LCDFont *f)
 {
-	return f == app.big ? 26 : f == app.tiny ? 15 : PITCH;
+	// The mono font's cell is trimmed to its ink: 1 px between lines.
+	return f == app.big ? 26 : f == app.tiny ? 15 : f == app.mono ? pd->graphics->getFontHeight(f) + 1 : PITCH;
 }
 
 // Draws wrapped lines; align is kAlignTextLeft or kAlignTextCenter (x is
@@ -614,10 +689,11 @@ static int draw_para(LCDFont *f, const char *s, int x, int y, int w, int max, LC
 		if (cut && i == n - 1) {
 			size_t len = strlen(buf);
 			while (len > 0 && buf[len - 1] == ' ') buf[--len] = 0;
-			int dots = text_width(f, "…", 1);
+			const char *ell = "…";
+			int dots = width_of(f, ell);
 			size_t k = fit(f, buf, codepoints(buf), w - dots);
 			buf[byte_at(buf, k)] = 0;
-			strcat(buf, "…");
+			strcat(buf, ell);
 		}
 		int lx = align == kAlignTextCenter ? x - width_of(f, buf) / 2 : x;
 		draw_text(f, buf, lx, y + i * pitch_of(f), c);
@@ -863,6 +939,14 @@ static const char *item_detail(const pager_item *it)
 
 static bool is_question(const pager_item *it) { return !strcmp(it->kind, "question"); }
 
+#define MONO_ASCENT 15   // px from the mono font's cell top to its baseline
+
+// An agent's own words are set in the mono font; Chaperone's are not.
+static LCDFont *detail_font(const pager_item *it)
+{
+	return !it->answered && it->msg[0] ? app.mono : app.small;
+}
+
 #define LIST_Y      (HEAD_H + 2)
 #define LIST_BOTTOM (FOOT_Y - 1)
 #define ROW_H       46
@@ -873,7 +957,7 @@ static int expanded_lines(const pager_item *it)
 {
 	span lines[3];
 	bool cut;
-	return wrap(app.small, item_detail(it), DETAIL_W, lines, 3, &cut);
+	return wrap(detail_font(it), item_detail(it), DETAIL_W, lines, 3, &cut);
 }
 
 static int sel_height;   // the selected row's height, worked out once a frame in draw_list
@@ -901,8 +985,11 @@ static void draw_row(int i, int y, bool selected, int right)
 	draw_text(app.tiny, it->address, tr - aw, y + t + 3, c);
 	draw_line(it->answered && !selected ? app.small : app.bold, item_name(it), TEXT_X, y + t, tr - aw - 10 - TEXT_X, c);
 
-	if (selected) draw_para(app.small, item_detail(it), TEXT_X, y + t + 20, DETAIL_W, 3, c, kAlignTextLeft);
-	else draw_line(app.small, item_detail(it), TEXT_X, y + t + 20, tr - TEXT_X, c);
+	// Roobert's baseline is 17 px down its cell; put the mono font's there too.
+	LCDFont *df = detail_font(it);
+	int dy = y + t + 20 + (df == app.mono ? 17 - MONO_ASCENT : 0);
+	if (selected) draw_para(df, item_detail(it), TEXT_X, dy, DETAIL_W, 3, c, kAlignTextLeft);
+	else draw_line(df, item_detail(it), TEXT_X, dy, tr - TEXT_X, c);
 	if (!selected) pd->graphics->drawLine(TEXT_X, y + h - 1, tr, y + h - 1, 1, GRAY);
 }
 
@@ -932,7 +1019,7 @@ static void draw_list(void)
 		snprintf(app.selected, sizeof app.selected, "%s", p->items[0].address);
 	}
 	// Scroll so the selected row, which is taller, fits; then fill the space below.
-	sel_height = 28 + PITCH * expanded_lines(&p->items[sel]) + 7;
+	sel_height = 28 + pitch_of(detail_font(&p->items[sel])) * expanded_lines(&p->items[sel]) + 7;
 	int area = LIST_BOTTOM - LIST_Y;
 	if (app.top > sel) app.top = sel;
 	for (;;) {
@@ -1087,7 +1174,8 @@ static void build_peek(size_t len)
 		for (const char *q = a; q < b && out < end; ) {
 			const char *from = q;
 			uint32_t c = utf8_next(&q);
-			const char *sub = c == '\t' ? " " : c < 0x80 ? NULL : plain(c);
+			// Symbols the mono font lacks become plain ones.
+			const char *sub = c == '\t' ? " " : c < 0x80 || (c != 0xA0 && has_glyph(app.mono, c)) ? NULL : plain(c);
 			if (sub) { size_t l = strlen(sub); if (out + l < end) { memcpy(out, sub, l); out += l; } }
 			else { size_t l = (size_t)(q - from); if (out + l < end) { memcpy(out, from, l); out += l; } }
 		}
@@ -1098,7 +1186,7 @@ static void build_peek(size_t len)
 		const char *at = line;
 		int w = boxed ? width - 10 : width;
 		while (left > 0 && peek_count < PEEK_MAX) {
-			size_t n = fit(app.small, at, left, w), take = n;
+			size_t n = fit(app.mono, at, left, w), take = n;
 			if (n < left && at[byte_at(at, n)] != ' ') {   // break at the last space, if there is one
 				size_t space = 0;
 				const char *q = at;
@@ -1121,24 +1209,26 @@ static void build_peek(size_t len)
 	peek_built_len = len;
 }
 
-// The built screen lines from app.peek_top, between the header and bottom,
-// with a scroll bar when they don't all fit.
+// The built screen lines from app.peek_top, white on a black panel between
+// the header and bottom, with a scroll bar when they don't all fit.
 static void draw_screen_lines(int bottom)
 {
-	int top_y = LIST_Y + 2, shown = (bottom - top_y) / PITCH;
+	int pitch = pitch_of(app.mono);
+	pd->graphics->fillRect(0, HEAD_H - 2, W, bottom - (HEAD_H - 2), kColorBlack);   // from the header's rule
+	int top_y = HEAD_H + 3, shown = (bottom - 2 - top_y) / pitch;
 	if (shown < 1) shown = 1;
 	int max_top = peek_count > shown ? peek_count - shown : 0;
 	if (app.peek_top < 0 || app.peek_top > max_top) app.peek_top = max_top;
 
 	for (int i = 0; i < shown && app.peek_top + i < peek_count; i++) {
-		int k = app.peek_top + i, y = top_y + i * PITCH;
+		int k = app.peek_top + i, y = top_y + i * pitch;
 		if (plines[k].kind == PL_RULE) {
-			pd->graphics->drawLine(MARGIN, y + 10, W - MARGIN - 10, y + 10, 1, kColorBlack);
+			pd->graphics->drawLine(MARGIN, y + pitch / 2, W - MARGIN - 10, y + pitch / 2, 1, kColorWhite);
 		} else if (plines[k].kind == PL_BOXED) {
-			pd->graphics->fillRect(MARGIN, y, 2, PITCH, kColorBlack);
-			draw_cps(app.small, plines[k].s, plines[k].cps, MARGIN + 10, y, kColorBlack);
+			pd->graphics->fillRect(MARGIN, y, 2, pitch, kColorWhite);
+			draw_cps(app.mono, plines[k].s, plines[k].cps, MARGIN + 10, y, kColorWhite);
 		} else {
-			draw_cps(app.small, plines[k].s, plines[k].cps, MARGIN, y, kColorBlack);
+			draw_cps(app.mono, plines[k].s, plines[k].cps, MARGIN, y, kColorWhite);
 		}
 	}
 
@@ -1147,17 +1237,20 @@ static void draw_screen_lines(int bottom)
 		if (thumb < 12) thumb = 12;
 		int ty = LIST_Y + 4 + (max_top ? (track - thumb) * app.peek_top / max_top : 0);
 		pd->graphics->fillRect(W - 4, LIST_Y + 4, 2, track, GRAY);
-		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorBlack);
+		pd->graphics->fillRoundRect(W - 5, ty, 4, thumb, 2, kColorWhite);
 	}
 }
 
-// Once a new screen arrives: the menu on it, for an agent that's blocked.
+// Once a new screen arrives: the menu on it, for an agent that's blocked,
+// or the suggested reply in its input box, for one that finished.
 static void refresh_options(const pager_item *it)
 {
 	pager *p = app.pg;
 	if (p->screen_serial == app.peek_serial || app.opts_serial == p->screen_serial) return;
 	app.opts_serial = p->screen_serial;
 	if (!it || it->finished || !pager_find_options(p->screen, &app.opts)) memset(&app.opts, 0, sizeof app.opts);
+	if (!it || !it->finished || !pager_find_suggestion(p->screen, app.suggest, sizeof app.suggest, &app.suggest_start))
+		app.suggest[0] = 0;
 	app.pick = app.opts.cursor;
 	app.opt_top = 0;
 }
@@ -1165,6 +1258,12 @@ static void refresh_options(const pager_item *it)
 static bool menu_showing(const pager_item *it)
 {
 	return it && !it->finished && !it->answered && app.opts.count >= 2 &&
+	       app.pg->screen_serial != app.peek_serial && app.opts_serial == app.pg->screen_serial;
+}
+
+static bool suggestion_showing(const pager_item *it)
+{
+	return it && it->finished && !it->answered && app.suggest[0] &&
 	       app.pg->screen_serial != app.peek_serial && app.opts_serial == app.pg->screen_serial;
 }
 
@@ -1179,8 +1278,7 @@ static void draw_menu(const pager_item *it)
 	if (app.pick >= app.opt_top + shown) app.opt_top = app.pick - shown + 1;
 	int oy = LIST_BOTTOM - shown * OPT_H, right = n > shown ? W - 12 : W - 4;
 
-	draw_screen_lines(oy - 6);
-	pd->graphics->fillRect(0, oy - 4, W, 2, kColorBlack);
+	draw_screen_lines(oy - 3);
 	for (int i = 0; i < shown; i++) {
 		int k = app.opt_top + i, y = oy + i * OPT_H;
 		bool on = k == app.pick;
@@ -1201,6 +1299,19 @@ static void draw_menu(const pager_item *it)
 	draw_footer(h, 4);
 }
 
+// A finished agent's suggested reply, drawn like a highlighted option
+// under its screen, in place of its input box. ▶ sends it.
+static void draw_suggestion(void)
+{
+	int oy = LIST_BOTTOM - OPT_H, right = W - 4;
+	draw_screen_lines(oy - 3);
+	pd->graphics->fillRoundRect(4, oy + 1, right - 4, OPT_H - 2, 6, kColorBlack);
+	key_mark('R', 13, oy + 3, kColorWhite);
+	draw_line(app.bold, app.suggest, 30, oy + 2, right - 30 - 8, kColorWhite);
+	hint h[] = { {'R', "Send"}, {'A', "Yes"}, {'B', "No"}, {'L', "Back"}, {'C', "Scroll"} };
+	draw_footer(h, 5);
+}
+
 static void draw_peek(void)
 {
 	pager *p = app.pg;
@@ -1218,12 +1329,13 @@ static void draw_peek(void)
 		return;
 	}
 	refresh_options(it);
-	bool menu = menu_showing(it);
-	size_t len = menu ? app.opts.start : strlen(p->screen);
+	bool menu = menu_showing(it), suggest = suggestion_showing(it);
+	size_t len = menu ? app.opts.start : suggest ? app.suggest_start : strlen(p->screen);
 	if (peek_built != p->screen_serial || peek_built_len != len) build_peek(len);
 	if (menu) { draw_menu(it); return; }
+	if (suggest) { draw_suggestion(); return; }
 
-	draw_screen_lines(LIST_BOTTOM);
+	draw_screen_lines(FOOT_Y);   // down to the footer's rule
 	if (!it || it->answered) {
 		hint h[] = { {'L', "Back"}, {'C', "Scroll"} };
 		draw_footer(h, 2);
@@ -1342,10 +1454,10 @@ static void draw_setup(void)
 static void draw_big_mono(const char *s, size_t cps, int x, int y)
 {
 	if (!app.fp_line) app.fp_line = pd->graphics->newBitmap(8 * 24, 16, kColorClear);
-	if (!app.fp_line) { draw_cps(app.mono, s, cps, x, y, kColorBlack); return; }
+	if (!app.fp_line) { draw_cps(app.fp, s, cps, x, y, kColorBlack); return; }
 	pd->graphics->clearBitmap(app.fp_line, kColorClear);
 	pd->graphics->pushContext(app.fp_line);
-	draw_cps(app.mono, s, cps, 0, 0, kColorBlack);
+	draw_cps(app.fp, s, cps, 0, 0, kColorBlack);
 	pd->graphics->popContext();
 	pd->graphics->drawScaledBitmap(app.fp_line, x, y, 2.0f, 2.0f);
 }
@@ -1367,7 +1479,7 @@ static void draw_fingerprint(void)
 	draw_big_mono(hash + byte_at(hash, first), n - first, lx, by + 42);
 
 	draw_text(app.small, "On the Mac, run this in Terminal and compare:", MARGIN, 118, kColorBlack);
-	draw_text(app.mono, "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub", MARGIN, 140, kColorBlack);
+	draw_text(app.fp, "ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub", MARGIN, 140, kColorBlack);
 	draw_para(app.bold, "Your password is sent only if you press Ⓐ. If anything differs, press Ⓑ.",
 	          MARGIN, 164, W - 2 * MARGIN, 2, kColorBlack, kAlignTextLeft);
 	hint h[] = { {'A', "It matches, send password"}, {'B', "Cancel"} };
@@ -1468,6 +1580,7 @@ static void input(void)
 	test_pushed = 0;
 #endif
 	float crank = pd->system->getCrankChange();
+	if (held || pushed || released || crank != 0) app.last_input = now();
 	if (app.keyboard || app.editing) return;   // the keyboard has the buttons
 	pager *p = app.pg;
 
@@ -1503,7 +1616,10 @@ static void input(void)
 			if (pushed & kButtonUp) app.peek_top = app.peek_top > 3 ? app.peek_top - 3 : 0;
 		}
 		if (!it || it->answered || !loaded) return;   // read it before answering
-		if (pushed & kButtonA) {
+		if ((pushed & kButtonRight) && suggestion_showing(it)) {
+			pager_accept(p, sel, app.suggest);
+			app.peek = false;
+		} else if (pushed & kButtonA) {
 			if (menu) pager_pick(p, sel, app.opts.cursor, app.pick, app.opts.label[app.pick]);
 			else if (it->finished) pager_reply(p, sel, "yes");
 			else pager_answer(p, sel, true);
@@ -1637,6 +1753,16 @@ static void update(void)
 	}
 	input();
 	draw();
+
+	// Nothing pressed for a while on the list or a screen: one frame a
+	// second, which still reads the network and catches the next press.
+	bool idle = app.phase == RUNNING && app.pager_started && !app.keyboard && !app.editing &&
+	            (int32_t)(now() - app.last_input) > IDLE_MS;
+	if (idle != app.idle) {
+		app.idle = idle;
+		pd->display->setRefreshRate(idle ? IDLE_FPS : ACTIVE_FPS);
+		say("%s", idle ? "idle: 1 frame a second" : "awake");
+	}
 #ifdef FRAME_DUMP
 	// Test builds only: save the screen as frame.pbm twice a second.
 	static uint32_t last_dump;
@@ -1709,7 +1835,7 @@ static int lua_test_push(lua_State *L)
 
 static void setup(void)
 {
-	pd->display->setRefreshRate(20);
+	pd->display->setRefreshRate(ACTIVE_FPS);
 	say("--- start");
 	pd->system->setPeripheralsEnabled(kAccelerometer);
 	crypto_blake2b_init(&app.pool, 64);
@@ -1719,11 +1845,13 @@ static void setup(void)
 	app.bold = pd->graphics->loadFont("/System/Fonts/Roobert-11-Bold.pft", &err);
 	app.tiny = pd->graphics->loadFont("/System/Fonts/Roobert-10-Bold.pft", &err);
 	app.big = pd->graphics->loadFont("/System/Fonts/Roobert-20-Medium.pft", &err);
-	app.mono = pd->graphics->loadFont("fonts/Roobert-11-Mono-Condensed", &err);   // bundled: not a system font
+	app.mono = pd->graphics->loadFont("fonts/chaperone-mono-18b", &err);         // bundled: Terminus Font, SIL OFL
+	app.fp = pd->graphics->loadFont("fonts/Roobert-11-Mono-Condensed", &err);   // bundled: not a system font
 	if (!app.bold) app.bold = app.small;
 	if (!app.tiny) app.tiny = app.small;
 	if (!app.big) app.big = app.bold;
 	if (!app.mono) app.mono = app.small;
+	if (!app.fp) app.fp = app.mono;
 	app.ssh = pd->system->realloc(NULL, sizeof *app.ssh);
 	app.pg = pd->system->realloc(NULL, sizeof *app.pg);
 	if (!app.ssh || !app.pg) { broken("%s", "Out of memory."); return; }
@@ -1767,10 +1895,19 @@ int eventHandler(PlaydateAPI *playdate, PDSystemEvent event, uint32_t arg)
 #ifdef FRAME_DUMP
 		pd->lua->addFunction(lua_test_push, "chaperone.testPush", &err);
 #endif
+	} else if (event == kEventLock) {
+		// On a Playdate, the connection didn't survive a lock, and reconnecting
+		// afterwards kept failing until a relaunch. So close it before the
+		// Playdate sleeps, which also ends the Mac's side, and connect again
+		// on unlock.
+		if (!app.pairing && (app.phase == RUNNING || app.phase == OPENING)) disconnect("The Playdate was locked.");
 	} else if (event == kEventUnlock || event == kEventResume) {
 		if (app.phase == DOWN) app.retry_at = now();
 	} else if (event == kEventTerminate) {
+		// update() can still run after this (seen when the Mac asked for
+		// disk mode): with the connection gone, RUNNING would read from NULL.
 		close_connection();
+		app.phase = BROKEN;
 		crypto_wipe(app.password, sizeof app.password);
 	}
 	return 0;
